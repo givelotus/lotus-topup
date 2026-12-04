@@ -1,0 +1,18 @@
+[package]
+name = "lotus-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core pure-Rust cryptographic, address, transaction v7, and PSBT primitives for Lotus (XPI)."
+
+[dependencies]
+blake3.workspace = true
+hex.workspace = true
+k256.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
