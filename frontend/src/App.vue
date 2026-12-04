@@ -268,6 +268,12 @@ async function copy(value, success) {
   }
 }
 
+function saveReceipt() {
+  const path = paymentPath(activePath.value);
+  if (!path || !config.value || !receipt.value?.refund_address) return;
+  return copy(new URL(path, config.value.public_origin).href, 'Receipt link copied.');
+}
+
 async function displayQr(value) {
   const { default: encoder } = await import('qrcode');
   return encoder.toDataURL(value, { errorCorrectionLevel: 'M', margin: 2, scale: 4 });
@@ -427,8 +433,7 @@ onUnmounted(() => {
 
           <div v-if="receipt.refund_address" class="save">
             <button type="button" class="button secondary"
-              @click="copy(new URL(activePath, config.public_origin).href, 'Receipt link copied.')"
-              :disabled="!config">Save receipt link</button>
+              @click="saveReceipt" :disabled="!config">Save receipt link</button>
             <p v-if="receipt.category !== 'airtime'" class="helper">
               Anyone with this link can see your code. Share it only with the person using it.
             </p>

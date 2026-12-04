@@ -85,11 +85,16 @@ for (const [index, tab] of catalogs.entries()) {
     expect(posted.headers()['referrer-policy']).toBe('no-referrer');
     await expect(page.getByText('Zap. Delivered.')).toBeVisible();
     if (heading) await expect(page.getByRole('heading', { name: heading })).toBeVisible();
+    const privateBookmark = new URL(result.receipt_path, page.url()).href;
+    await page.getByRole('button', { name: 'Save receipt link' }).click();
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(privateBookmark);
+    expect(privateBookmark).not.toBe(href.searchParams.get('return'));
     const separate = await browser.newContext();
     try {
       const status = await separate.newPage();
       await status.goto(new URL(result.return_path, page.url()).href);
       await expect(status.getByText('Zap. Delivered.')).toBeVisible();
+      await expect(status.getByRole('button', { name: 'Save receipt link' })).toHaveCount(0);
       if (heading) await expect(status.getByRole('heading', { name: heading })).toHaveCount(0);
     } finally {
       await separate.close();
