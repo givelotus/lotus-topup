@@ -152,7 +152,11 @@ test('utility token delivery preserves the 320 px receipt layout with open payme
   await page.goto('/');
   const quote = await fillQuote(page, catalogs[1]);
   const baseline = await positionInPaymentDetails(page);
-  await injection(request, quote.receipt.payment_address, atomic(quote.receipt.expected));
+  const paid = atomic(quote.receipt.expected);
+  const txid = await injection(request, quote.receipt.payment_address, paid, { confirmations: 0 });
+  await expect(page.getByText('Payment seen. Waiting for confirmation.')).toBeVisible();
+  await expectStableReceipt(page, baseline);
+  await injection(request, quote.receipt.payment_address, paid, { txid });
   await expect(page.getByRole('heading', { name: 'Prepaid meter token' })).toBeVisible();
   await expectStableReceipt(page, baseline);
 });
