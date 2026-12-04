@@ -20,6 +20,7 @@ services:
       BRAND_NAME: ${BRAND_NAME:-Top Up}
       PUBLIC_ROOT_DOMAIN: ${PUBLIC_ROOT_DOMAIN:-http://localhost:4173}
       VASE_WEB_URL: ${VASE_WEB_URL:-http://127.0.0.1:4181}
+      VASE_NATIVE_INTENTS:
       TOPUP_PROVIDER: mock
       CHAIN_MODE: mock
       XPI_USD_OVERRIDE: ${XPI_USD_OVERRIDE:-0.25}

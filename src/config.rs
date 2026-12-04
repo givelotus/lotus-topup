@@ -16,6 +16,7 @@ pub struct Config {
     pub public_origin: Url,
     pub vase_origin: Url,
     pub vase_web_intents: bool,
+    pub vase_native_intents: bool,
     pub price_url: Url,
     pub usd_override: Option<String>,
     pub markup: [i32; 4],
@@ -134,6 +135,14 @@ impl Config {
         let vase_web_intents = option("VASE_WEB_INTENTS", default_intents)?
             .parse::<bool>()
             .map_err(|_| "VASE_WEB_INTENTS must be true or false.")?;
+        let default_native_intents = if chain_mode == ChainMode::Testnet {
+            "false"
+        } else {
+            "true"
+        };
+        let vase_native_intents = option("VASE_NATIVE_INTENTS", default_native_intents)?
+            .parse::<bool>()
+            .map_err(|_| "VASE_NATIVE_INTENTS must be true or false.")?;
         Ok(Self {
             database: required("DATABASE_URL")?,
             brand,
@@ -143,6 +152,7 @@ impl Config {
             )?,
             vase_origin,
             vase_web_intents,
+            vase_native_intents,
             price_url: web_url(&option("PRICE_ORACLE_URL", EXPLORER_PRICE)?, false)?,
             usd_override,
             markup: markups,

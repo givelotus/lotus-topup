@@ -466,7 +466,7 @@ onUnmounted(() => {
             <a class="button primary" :href="links.web" :target="config.vase_web_intents === false ? '_blank' : undefined"
               rel="noreferrer">{{ config.vase_web_intents === false ? 'Open Web Vase' : 'Pay in Web Vase' }} <span aria-hidden="true">↗</span></a>
             <p v-if="config.vase_web_intents === false" class="helper">Copy the address and exact amount below, then enter them in Web Vase’s Send screen.</p>
-            <a v-if="config.address_hrp !== 'txpi'" class="button secondary" :href="links.native">Open Vase App <span aria-hidden="true">↗</span></a>
+            <a v-if="config.vase_native_intents" class="button secondary" :href="links.native">Open Vase App <span aria-hidden="true">↗</span></a>
             <button type="button" class="button secondary" @click="copy(links.native, 'Payment URI copied.')">Copy Payment URI</button>
             <div class="copy-row">
               <button type="button" class="text-button" @click="copy(receipt.payment_address, 'Address copied.')">Copy Address</button>

@@ -42,6 +42,7 @@ Use a Vase receive address beginning with `txpi1`. The default hosted wallet ope
 | `BRAND_NAME` | Name displayed in checkout, page title, and installation manifest, default `Top Up` |
 | `PUBLIC_ROOT_DOMAIN` | Exact HTTPS origin, or explicit loopback HTTP fixture |
 | `VASE_WEB_URL` | Exact Web Vase origin. Its return allowlist must contain the storefront origin. |
+| `VASE_NATIVE_INTENTS` | Show Open Vase App for builds that support the storefront’s network. Defaults to `false` on public testnet and `true` on regtest and mock. The payment URI and QR are always available. |
 | `TOPUP_PROVIDER` | `mock` for the admitted test profiles |
 | `MARKUP_BPS` | Default markup applied to cost, from 0 through 10000 basis points |
 | `MARKUP_BPS_AIRTIME`, `MARKUP_BPS_UTILITY`, `MARKUP_BPS_GIFTCARD`, `MARKUP_BPS_ESIM` | Category overrides. eSIM falls back to 2500 bps if neither override nor the generic value is set. |

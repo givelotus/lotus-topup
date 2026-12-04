@@ -31,6 +31,7 @@ pub struct Site {
     pub public_origin: String,
     pub vase_origin: String,
     pub vase_web_intents: bool,
+    pub vase_native_intents: bool,
     pub markups: [i32; 4],
     pub mock_key: Option<String>,
     pub asset_dir: PathBuf,
@@ -115,6 +116,7 @@ struct PublicSite<'a> {
     minimum_payment: &'static str,
     address_hrp: &'static str,
     vase_web_intents: bool,
+    vase_native_intents: bool,
 }
 
 async fn site(State(app): State<App>) -> Response {
@@ -128,6 +130,7 @@ async fn site(State(app): State<App>) -> Response {
         minimum_payment: "0.546",
         address_hrp: profile.address_network.hrp(),
         vase_web_intents: app.site.vase_web_intents,
+        vase_native_intents: app.site.vase_native_intents,
     })
     .into_response()
 }

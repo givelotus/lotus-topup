@@ -101,6 +101,7 @@ async fn start() -> Result<(), String> {
             public_origin: config.public_origin.origin().ascii_serialization(),
             vase_origin: config.vase_origin.origin().ascii_serialization(),
             vase_web_intents: config.vase_web_intents,
+            vase_native_intents: config.vase_native_intents,
             markups: config.markup,
             mock_key: config.mock_key,
             asset_dir: config.asset_dir,
