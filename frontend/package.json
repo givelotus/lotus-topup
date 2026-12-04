@@ -1,0 +1,20 @@
+{
+  "name": "lotus-topup-web",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "scripts": {
+    "build": "vite build",
+    "test": "node --test tests/*.test.mjs",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "qrcode": "1.5.4",
+    "vue": "3.5.46"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1",
+    "@vitejs/plugin-vue": "6.0.11",
+    "vite": "7.3.8"
+  }
+}

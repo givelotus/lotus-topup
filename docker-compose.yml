@@ -1,0 +1,52 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: topup
+      POSTGRES_DB: topup
+      POSTGRES_HOST_AUTH_METHOD: trust
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -d topup -U topup"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    volumes:
+      - db:/var/lib/postgresql/data
+    networks: [database]
+  app:
+    build: .
+    environment:
+      DATABASE_URL: postgres://topup@postgres/topup
+      BRAND_NAME: ${BRAND_NAME:-Top Up}
+      PUBLIC_ROOT_DOMAIN: ${PUBLIC_ROOT_DOMAIN:-http://localhost:4173}
+      VASE_WEB_URL: ${VASE_WEB_URL:-http://127.0.0.1:4181}
+      TOPUP_PROVIDER: mock
+      CHAIN_MODE: mock
+      XPI_USD_OVERRIDE: ${XPI_USD_OVERRIDE:-0.25}
+      MARKUP_BPS:
+      MARKUP_BPS_AIRTIME:
+      MARKUP_BPS_UTILITY:
+      MARKUP_BPS_GIFTCARD:
+      MARKUP_BPS_ESIM:
+      PRICE_ORACLE_URL:
+      MOCK_CHAIN_KEY: ${MOCK_CHAIN_KEY-}
+    ports:
+      - "127.0.0.1:${TOPUP_PORT:-4173}:4173"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4173/api/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    volumes:
+      - checkout:/state
+    networks: [database, ingress]
+volumes:
+  db:
+  checkout:
+networks:
+  database:
+    internal: true
+  ingress: {}
