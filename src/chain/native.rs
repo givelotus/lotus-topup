@@ -31,7 +31,8 @@ const ZERO_TOKEN: &str = "000000000000000000000000000000000000000000000000000000
 const EXPLORER: &str = "v2/explorer/v1/";
 const MAX_MEMPOOL_TRANSACTIONS: usize = 256;
 const MAX_PAGE_COUNT: usize = 32;
-const REFUND_FEE_ATOMS: u64 = 1_000;
+const MIN_REFUND_FEE_ATOMS: u64 = 1_000;
+const MAX_REFUND_PAYMENT_INPUTS: usize = 100;
 const CHANGE_DUST_ATOMS: u64 = 546;
 const COINBASE_MATURITY: i32 = 100;
 
@@ -536,7 +537,7 @@ impl NativeChain {
         &self,
         job: Uuid,
         coins: Vec<Coin>,
-        atoms: u64,
+        fee: u64,
     ) -> Result<PaymentOutput, ChainError> {
         let mut transaction = self.pool.begin().await.map_err(|_| ChainError)?;
         // Give all shop instances the same scheduler lock over the one on-chain reserve.
@@ -556,8 +557,7 @@ impl NativeChain {
             if coin.spent
                 || coin.payment.confirmations < self.confirmations
                 || (coin.coinbase && coin.payment.confirmations <= COINBASE_MATURITY)
-                || u64::try_from(coin.payment.atoms).map_err(|_| ChainError)?
-                    < atoms + REFUND_FEE_ATOMS
+                || u64::try_from(coin.payment.atoms).map_err(|_| ChainError)? < fee
             {
                 continue;
             }
@@ -583,57 +583,112 @@ impl NativeChain {
     }
 }
 
+struct RefundSpend<'a> {
+    input: Input,
+    branch_root: Hash32,
+    amount: u64,
+    key: &'a SecretKey,
+}
+
+impl<'a> RefundSpend<'a> {
+    fn new(txid: &str, vout: i32, atoms: i64, key: &'a SecretKey) -> Result<Self, ChainError> {
+        let public_key = key.xonly_public_key().0;
+        let address = Address::from_xonly_pubkey(Network::Regtest, &public_key);
+        Ok(Self {
+            input: Input {
+                prev_out: OutPoint {
+                    txid: hash32(txid)?,
+                    index: u32::try_from(vout).map_err(|_| ChainError)?,
+                },
+                sequence: u32::MAX,
+                auth: InputAuth::Spend {
+                    path_index: 0,
+                    witnesses: vec![BranchWitness {
+                        script: keyhash_program(&address.payload).to_vec(),
+                        siblings: Vec::new(),
+                        args: vec![vec![0; 64], public_key.to_vec()],
+                    }],
+                },
+            },
+            branch_root: address.branch_root(),
+            amount: u64::try_from(atoms).map_err(|_| ChainError)?,
+            key,
+        })
+    }
+
+    fn previous_output(&self) -> CoinOutput {
+        CoinOutput::Native(Output::native_payment(self.amount, self.branch_root))
+    }
+}
+
+fn refund_fee(spend: &RefundSpend<'_>, total_inputs: usize) -> Result<u64, ChainError> {
+    let mut input = Vec::new();
+    spend.input.encode_full(&mut input);
+    let output = Output::native_payment(1, spend.branch_root)
+        .encode_to_vec()
+        .map_err(|_| ChainError)?;
+    // The admitted lab uses at least one atom per serialized byte. Size includes
+    // the reserve keyhash spend and up to two outputs, including merchant change.
+    let size = 16 + input.len() * total_inputs + output.len() * 2;
+    Ok(MIN_REFUND_FEE_ATOMS.max(size as u64))
+}
+
 fn sign_refund(
-    secret: &SecretKey,
-    reserve: &PaymentOutput,
+    payments: Vec<RefundSpend<'_>>,
+    reserve: RefundSpend<'_>,
     recipient: &Address,
     atoms: u64,
 ) -> Result<PreparedRefund, ChainError> {
-    let public_key = secret.xonly_public_key().0;
-    let reserve_address = Address::from_xonly_pubkey(Network::Regtest, &public_key);
-    let reserve_root = reserve_address.branch_root();
-    let amount_in = u64::try_from(reserve.atoms).map_err(|_| ChainError)?;
-    let change = amount_in
-        .checked_sub(atoms)
-        .and_then(|amount| amount.checked_sub(REFUND_FEE_ATOMS))
+    let authorized = payments.iter().try_fold(0_u64, |amount, spend| {
+        amount.checked_add(spend.amount).ok_or(ChainError)
+    })?;
+    let fee = refund_fee(&reserve, payments.len() + 1)?;
+    if authorized < atoms || reserve.amount < fee {
+        return Err(ChainError);
+    }
+    let merchant_principal = authorized - atoms;
+    let change = merchant_principal
+        .checked_add(reserve.amount - fee)
+        .filter(|amount| *amount <= MAX_ATOMS as u64)
         .ok_or(ChainError)?;
+    // Never burn merchant principal to eliminate a dust change output.
+    if merchant_principal > 0 && change < CHANGE_DUST_ATOMS {
+        return Err(ChainError);
+    }
+    let change_root = reserve.branch_root;
+    let spends: Vec<_> = payments.into_iter().chain([reserve]).collect();
     let mut transaction = Transaction {
         version: 7,
         lock: 0,
-        inputs: vec![Input {
-            prev_out: OutPoint {
-                txid: hash32(&reserve.txid)?,
-                index: u32::try_from(reserve.vout).map_err(|_| ChainError)?,
-            },
-            sequence: u32::MAX,
-            auth: InputAuth::Spend {
-                path_index: 0,
-                witnesses: vec![BranchWitness {
-                    script: keyhash_program(&reserve_address.payload).to_vec(),
-                    siblings: Vec::new(),
-                    args: vec![vec![0; 64], public_key.to_vec()],
-                }],
-            },
-        }],
+        inputs: spends.iter().map(|spend| spend.input.clone()).collect(),
         outputs: vec![Output::native_payment(atoms, recipient.branch_root())],
     };
     if change >= CHANGE_DUST_ATOMS {
         transaction
             .outputs
-            .push(Output::native_payment(change, reserve_root));
+            .push(Output::native_payment(change, change_root));
     }
-    let coins = [Some(CoinOutput::Native(Output::native_payment(
-        amount_in,
-        reserve_root,
-    )))];
-    let message = transaction
-        .signature_message(&CHAIN_ID, SigMode::Full, 0, 0, &reserve_root, &coins)
-        .map_err(|_| ChainError)?;
-    let signature = secret.sign(&message).map_err(|_| ChainError)?;
-    let InputAuth::Spend { witnesses, .. } = &mut transaction.inputs[0].auth else {
-        return Err(ChainError);
-    };
-    witnesses[0].args[0] = signature.to_vec();
+    let coins: Vec<_> = spends
+        .iter()
+        .map(|spend| Some(spend.previous_output()))
+        .collect();
+    for (index, spend) in spends.iter().enumerate() {
+        let message = transaction
+            .signature_message(
+                &CHAIN_ID,
+                SigMode::Full,
+                index,
+                0,
+                &spend.branch_root,
+                &coins,
+            )
+            .map_err(|_| ChainError)?;
+        let signature = spend.key.sign(&message).map_err(|_| ChainError)?;
+        let InputAuth::Spend { witnesses, .. } = &mut transaction.inputs[index].auth else {
+            return Err(ChainError);
+        };
+        witnesses[0].args[0] = signature.to_vec();
+    }
     Ok(PreparedRefund {
         txid: hex::encode(transaction.txid(&CHAIN_ID).map_err(|_| ChainError)?),
         payload: transaction.encode().map_err(|_| ChainError)?,
@@ -686,34 +741,56 @@ impl Chain for NativeChain {
         atoms: i64,
         inputs: &[RefundInput],
     ) -> Result<PreparedRefund, ChainError> {
-        if from != self.address(order)? || !(1..=MAX_ATOMS).contains(&atoms) || inputs.is_empty() {
+        let order_address = regtest_address(from)?;
+        let recipient = regtest_address(to)?;
+        if from != self.address(order)?
+            || !(1..=MAX_ATOMS).contains(&atoms)
+            || inputs.is_empty()
+            || inputs.len() > MAX_REFUND_PAYMENT_INPUTS
+            || recipient.branch_root() == order_address.branch_root()
+        {
             return Err(ChainError);
         }
-        let recipient = regtest_address(to)?;
         let anchor = self.anchor().await?;
         let order_coins = self
-            .indexed_coins(&regtest_address(from)?.branch_root(), false, &anchor)
+            .indexed_coins(&order_address.branch_root(), true, &anchor)
             .await?;
+        let order_key = self.secret(order.as_bytes())?;
         let mut referenced = HashSet::new();
-        let authorized = inputs.iter().try_fold(0_i64, |sum, input| {
-            if !referenced.insert((&input.txid, input.vout)) {
+        let mut payments = Vec::with_capacity(inputs.len());
+        let mut authorized = 0_i64;
+        for input in inputs {
+            if !referenced.insert((&input.txid, input.vout))
+                || !order_coins.iter().any(|coin| {
+                    !coin.spent
+                        && coin.payment.txid == input.txid
+                        && coin.payment.vout == input.vout
+                        && coin.payment.atoms == input.atoms
+                        && coin.payment.confirmations >= self.confirmations
+                        && (!coin.coinbase || coin.payment.confirmations > COINBASE_MATURITY)
+                })
+            {
                 return Err(ChainError);
             }
-            let valid = order_coins.iter().any(|coin| {
-                coin.payment.txid == input.txid
-                    && coin.payment.vout == input.vout
-                    && coin.payment.atoms == input.atoms
-                    && coin.payment.confirmations >= self.confirmations
-                    && (!coin.coinbase || coin.payment.confirmations > COINBASE_MATURITY)
-            });
-            if !valid {
-                return Err(ChainError);
-            }
-            sum.checked_add(input.atoms).ok_or(ChainError)
-        })?;
+            authorized = authorized.checked_add(input.atoms).ok_or(ChainError)?;
+            payments.push(RefundSpend::new(
+                &input.txid,
+                input.vout,
+                input.atoms,
+                &order_key,
+            )?);
+        }
         if authorized < atoms {
             return Err(ChainError);
         }
+        let fee = refund_fee(&payments[0], payments.len() + 1)?;
+        let principal = (authorized - atoms) as u64;
+        let minimum_reserve = fee
+            + if principal > 0 {
+                CHANGE_DUST_ATOMS.saturating_sub(principal)
+            } else {
+                0
+            };
         let reserve_coins = self
             .indexed_coins(
                 &regtest_address(&self.reserve_address()?)?.branch_root(),
@@ -722,8 +799,11 @@ impl Chain for NativeChain {
             )
             .await?;
         self.check_tip(&anchor).await?;
-        let reserved = self.reserve(job, reserve_coins, atoms as u64).await?;
-        sign_refund(&self.reserve_secret()?, &reserved, &recipient, atoms as u64)
+        let reserved = self.reserve(job, reserve_coins, minimum_reserve).await?;
+        let reserve_key = self.reserve_secret()?;
+        let reserve =
+            RefundSpend::new(&reserved.txid, reserved.vout, reserved.atoms, &reserve_key)?;
+        sign_refund(payments, reserve, &recipient, atoms as u64)
     }
 
     async fn broadcast_refund(
@@ -787,45 +867,62 @@ mod tests {
     }
 
     #[test]
-    fn exact_refund_and_reserve_change_are_signed_identically_on_retry() {
-        let key = SecretKey::from_bytes([1; 32]).unwrap();
-        let refund_destination = Address::from_xonly_pubkey(
+    fn refund_spends_the_order_and_a_fee_only_input_with_exact_change() {
+        let order_key = SecretKey::from_bytes([1; 32]).unwrap();
+        let reserve_key = SecretKey::from_bytes([2; 32]).unwrap();
+        let payer = Address::from_xonly_pubkey(
             Network::Regtest,
-            &SecretKey::from_bytes([2; 32]).unwrap().xonly_public_key().0,
+            &SecretKey::from_bytes([3; 32]).unwrap().xonly_public_key().0,
         );
-        let reserve = PaymentOutput {
-            txid: "22".repeat(32),
-            vout: 0,
-            atoms: 10_001_500,
-            confirmations: 101,
-            canonical: true,
-        };
-        let signed = sign_refund(&key, &reserve, &refund_destination, 1_000_001).unwrap();
-        let retry = sign_refund(&key, &reserve, &refund_destination, 1_000_001).unwrap();
+        let order = || RefundSpend::new(&"22".repeat(32), 1, 1_500_001, &order_key).unwrap();
+        let reserve = || RefundSpend::new(&"33".repeat(32), 2, 2_000, &reserve_key).unwrap();
+        let signed = sign_refund(vec![order()], reserve(), &payer, 1_200_001).unwrap();
+        let retry = sign_refund(vec![order()], reserve(), &payer, 1_200_001).unwrap();
         assert_eq!(retry.txid, signed.txid);
         assert_eq!(retry.payload, signed.payload);
         let tx = Transaction::decode(&signed.payload).unwrap();
         assert_eq!(
             tx.outputs[0],
-            Output::native_payment(1_000_001, refund_destination.branch_root())
+            Output::native_payment(1_200_001, payer.branch_root())
         );
-        assert_eq!(tx.outputs[1].value, 9_000_499);
-        let reserve_root = tx.outputs[1].branches[0];
-        let prev = [Some(CoinOutput::Native(Output::native_payment(
-            reserve.atoms as u64,
-            reserve_root,
-        )))];
-        let message = tx
-            .signature_message(&CHAIN_ID, SigMode::Full, 0, 0, &reserve_root, &prev)
-            .unwrap();
-        let InputAuth::Spend { ref witnesses, .. } = tx.inputs[0].auth else {
-            panic!("expected a keyhash spend");
-        };
-        let signature: [u8; 64] = witnesses[0].args[0].as_slice().try_into().unwrap();
-        let public_key: [u8; 32] = witnesses[0].args[1].as_slice().try_into().unwrap();
-        XOnlyPublicKey(public_key)
-            .verify(&message, &signature)
-            .unwrap();
+        assert_eq!(
+            tx.outputs[1],
+            Output::native_payment(301_000, reserve().branch_root)
+        );
+        let previous = [
+            Some(order().previous_output()),
+            Some(reserve().previous_output()),
+        ];
+        for (index, expected) in [order(), reserve()].iter().enumerate() {
+            assert_eq!(tx.inputs[index].prev_out, expected.input.prev_out);
+            let message = tx
+                .signature_message(
+                    &CHAIN_ID,
+                    SigMode::Full,
+                    index,
+                    0,
+                    &expected.branch_root,
+                    &previous,
+                )
+                .unwrap();
+            let InputAuth::Spend { ref witnesses, .. } = tx.inputs[index].auth else {
+                panic!("expected a keyhash spend");
+            };
+            let signature: [u8; 64] = witnesses[0].args[0].as_slice().try_into().unwrap();
+            let public_key: [u8; 32] = witnesses[0].args[1].as_slice().try_into().unwrap();
+            XOnlyPublicKey(public_key)
+                .verify(&message, &signature)
+                .unwrap();
+        }
+        let full = Transaction::decode(
+            &sign_refund(vec![order()], reserve(), &payer, 1_500_001)
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        assert_eq!(full.outputs[0].value, 1_500_001);
+        assert_eq!(full.outputs[1].value, 1_000);
+        assert!(refund_fee(&reserve(), 101).unwrap() > 1_000);
     }
 
     #[tokio::test]
@@ -846,16 +943,11 @@ mod tests {
         let recipient =
             Address::from_xonly_pubkey(Network::Regtest, &order_key.xonly_public_key().0);
         let root = hex::encode(recipient.branch_root());
-        let input = PaymentOutput {
-            txid: "33".repeat(32),
-            vout: 0,
-            atoms: 3_000_000,
-            confirmations: 101,
-            canonical: true,
-        };
+        let payment_key = SecretKey::from_bytes([7; 32]).unwrap();
+        let fee_key = SecretKey::from_bytes([8; 32]).unwrap();
         let provisional_payment = sign_refund(
-            &SecretKey::from_bytes([7; 32]).unwrap(),
-            &input,
+            vec![RefundSpend::new(&"33".repeat(32), 0, 3_000_000, &payment_key).unwrap()],
+            RefundSpend::new(&"44".repeat(32), 0, 2_000, &fee_key).unwrap(),
             &recipient,
             700_001,
         )
