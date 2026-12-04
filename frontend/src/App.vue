@@ -392,10 +392,12 @@ onUnmounted(() => {
                 placeholder="Enter the prepaid meter number" dir="ltr" required :disabled="busy">
             </div>
           </template>
-          <button class="button primary" type="submit" :disabled="!config" :aria-disabled="busy">
-            {{ pending === 'lookup' ? 'Checking…' : 'Find options' }} <span aria-hidden="true">→</span>
+          <button class="button primary checkout-action" type="submit" :disabled="!config"
+            :aria-disabled="busy" :data-pending="pending === 'lookup'">
+            Find options <span class="action-mark" aria-hidden="true"><span>→</span></span>
           </button>
         </form>
+        <p class="visually-hidden" role="status">{{ pending === 'lookup' ? 'Checking available options.' : pending === 'quote' ? 'Preparing your XPI quote.' : '' }}</p>
 
         <div v-if="error" class="message error" role="alert">{{ error }}</div>
 
@@ -424,8 +426,9 @@ onUnmounted(() => {
                 aria-describedby="refund-help">
               <p id="refund-help">In Vase, open Receive and copy your current Lotus address. We’ll use it if a refund is needed.</p>
             </div>
-            <button class="button primary" type="submit" :disabled="busy || !offer">
-              {{ busy ? 'Preparing payment…' : 'Get XPI quote' }} <span aria-hidden="true">→</span>
+            <button class="button primary checkout-action" type="submit" :disabled="!offer"
+              :aria-disabled="busy" :data-pending="pending === 'quote'">
+              Get XPI quote <span class="action-mark" aria-hidden="true"><span>→</span></span>
             </button>
           </form>
         </section>

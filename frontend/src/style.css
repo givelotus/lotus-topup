@@ -149,6 +149,36 @@ button.button, a.button {
 }
 .button.secondary:hover:not(:disabled) { background: #f0f5eb; }
 .button:disabled { opacity: .53; }
+.checkout-action[aria-disabled="true"] { cursor: default; }
+.action-mark { display: grid; place-items: center; inline-size: 1em; flex: none; }
+.action-mark > span, .action-mark::after { grid-area: 1 / 1; }
+.action-mark::after {
+  content: "";
+  inline-size: .8em;
+  block-size: .8em;
+  border: 2px solid currentColor;
+  border-inline-end-color: transparent;
+  border-radius: 50%;
+  opacity: 0;
+}
+.checkout-action[data-pending="true"] .action-mark > span { transition: opacity 100ms 300ms; opacity: 0; }
+.checkout-action[data-pending="true"] .action-mark::after {
+  transition: opacity 100ms 300ms;
+  opacity: 1;
+  animation: checkout-spin 700ms 300ms linear infinite;
+}
+@keyframes checkout-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .checkout-action[data-pending="true"] .action-mark::after { animation: none; }
+}
+.visually-hidden {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 .text-button {
   border: none;
   background: transparent;
