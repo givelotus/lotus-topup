@@ -33,6 +33,8 @@ pub enum InvalidTarget {
     Phone,
     #[error("Choose a valid destination country.")]
     Country,
+    #[error("The phone number does not match the selected country.")]
+    CountryMismatch,
     #[error("This destination is unavailable.")]
     Blocked,
     #[error("Enter a valid meter or account number.")]
@@ -115,7 +117,11 @@ impl TargetInput {
     pub fn normalize(self) -> Result<Target, InvalidTarget> {
         let (country, account) = match self.category {
             Category::Airtime => {
+                let asserted = self.country.as_deref().map(country).transpose()?;
                 let (phone, iso) = normalize_phone(self.phone.as_deref().unwrap_or_default())?;
+                if asserted.as_ref().is_some_and(|value| value != &iso) {
+                    return Err(InvalidTarget::CountryMismatch);
+                }
                 (iso, Some(phone))
             }
             Category::Utility => {
@@ -280,6 +286,7 @@ pub struct Receipt {
     pub confirmed: String,
     pub remaining: String,
     pub refunded: String,
+    pub pending_refund: String,
     pub expires_at: DateTime<Utc>,
     pub expires_in_seconds: i64,
     pub payment_address: Option<String>,

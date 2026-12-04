@@ -41,7 +41,7 @@ Fund the public refund reserve address printed on boot from the same regtest ins
 
 The same installation key must be retained with the database. It protects receipt capabilities and encrypted delivery. Back up the key and avoid logging either receipt token. Use independently random configuration and database credentials for each hosted installation.
 
-The production adapters implement the Reloadly airtime, utility and gift card APIs and eSIM Access. Running with paid providers is disabled while the current Lotus production profile is unadmitted. A live utility SKU additionally needs evidence for prepaid-only vending, meter verification, no arrears collection and secret token retrieval from that provider. The storefront contains no cash-out or fiat transfer path.
+The production adapters implement the Reloadly airtime, utility and gift card APIs and eSIM Access. A live gift SKU needs explicit closed-loop and single-code qualification. Products requiring a separate PIN do not reach checkout. Running with paid providers is disabled while the current Lotus production profile is unadmitted. A live utility SKU additionally needs evidence for prepaid-only vending, meter verification, no arrears collection and secret token retrieval from that provider. The storefront contains no cash-out or fiat transfer path.
 
 ## Test
 
@@ -67,9 +67,9 @@ The browser suite covers all four catalogs, mobile and desktop receipts, partial
 
 ## Settlement
 
-Only canonical, adequately confirmed current-Lotus payments are eligible for fulfillment. A five-minute quote can accumulate more than one payment, and canonical replacements retain their own first observation. Postgres claims provider and refund work durably. Once an irreversible provider request starts, uncertainty triggers reconciliation of that request. The wallet return token grants status only. Delivery details require the separate secret receipt link.
+Only canonical, adequately confirmed current-Lotus payments are eligible for fulfillment. A five-minute quote can accumulate more than one payment, and canonical replacements retain their own first observation. Postgres claims provider and refund work durably. The application saves acceptance and its provider reference before requesting any activation or redemption code. Following an ambiguous eSIM Access response, the application can replay the committed request with the original transaction ID for up to five minutes from dispatch. It never changes the transaction ID, SKU, quantity or price. Other uncertain purchases are reconciled using the original provider report. The wallet return token grants status only. Delivery details require the separate secret receipt link.
 
-A refund is made in XPI to the address chosen before payment. A prepared refund has a committed transaction ID and exact transaction bytes. A retry uses those same bytes. An unresolved carrier response, refund confirmation, or deep reorg shows as pending or under review.
+A refund is made in XPI to the address chosen before payment. A prepared refund has a committed transaction ID and exact transaction bytes. A retry uses those same bytes. If an input reorgs before signing and persistence, the application releases the unprepared reservation and recalculates the refund for remaining canonical inputs. Confirmed refunds are checked for 24 hours and move back to pending if their confirmation is lost. An unresolved carrier response, refund confirmation, or deep reorg shows as pending or under review.
 
 ## License
 

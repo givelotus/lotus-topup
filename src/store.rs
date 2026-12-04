@@ -45,7 +45,6 @@ pub struct Store {
 #[derive(FromRow)]
 struct Order {
     id: Uuid,
-    request_hash: Vec<u8>,
     idempotency_hash: Vec<u8>,
     receipt_hash: Vec<u8>,
     return_hash: Vec<u8>,
@@ -83,6 +82,8 @@ struct Coin {
 struct Fulfillment {
     state: String,
     provider_reference: Option<String>,
+    artifact_issued: bool,
+    can_replay_original: bool,
 }
 
 #[derive(FromRow)]
@@ -126,17 +127,13 @@ impl Store {
         markup: i32,
     ) -> Result<Checkout, StoreError> {
         let creation_key = hash(idempotency);
-        let request_hash =
-            hash(serde_json::to_vec(&(&target, offer_id, refund)).map_err(|_| CryptoError)?);
         let receipt_token = self.keys.token(b"receipt", &creation_key);
         let return_token = self.keys.token(b"status", &creation_key);
         let receipt_hash = hash(&receipt_token);
         let return_hash = hash(&return_token);
 
         if let Some(order) = lookup_order(&self.pool, &creation_key).await? {
-            if order.request_hash != request_hash {
-                return Err(StoreError::Conflict);
-            }
+            self.validate_replay(&order, &target, offer_id, refund)?;
             return self.checkout(order, receipt_token, return_token).await;
         }
         let offer = self
@@ -157,16 +154,15 @@ impl Store {
             .encrypt(format!("destination:{order_id}").as_bytes(), &target)?;
         sqlx::query(
             "WITH boundary AS (SELECT clock_timestamp() AS now)
-             INSERT INTO orders (id,idempotency_hash,request_hash,receipt_hash,return_hash,category,
+             INSERT INTO orders (id,idempotency_hash,receipt_hash,return_hash,category,
               destination,offer,target_mask,price_snapshot,markup_bps,price_atoms,payment_address,
               refund_address,chain_profile,created_at,expires_at,settle_by)
-             SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,now,
+             SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,now,
               now + interval '5 minutes',now + interval '35 minutes' FROM boundary
              ON CONFLICT (idempotency_hash) DO NOTHING",
         )
         .bind(order_id)
         .bind(creation_key.as_slice())
-        .bind(request_hash.as_slice())
         .bind(receipt_hash.as_slice())
         .bind(return_hash.as_slice())
         .bind(target.category.to_string())
@@ -184,10 +180,25 @@ impl Store {
         let order = lookup_order(&self.pool, &creation_key)
             .await?
             .ok_or(StoreError::MissingReceipt)?;
-        if order.request_hash != request_hash {
+        self.validate_replay(&order, &target, offer_id, refund)?;
+        self.checkout(order, receipt_token, return_token).await
+    }
+
+    fn validate_replay(
+        &self,
+        order: &Order,
+        target: &Target,
+        offer_id: &str,
+        refund: &str,
+    ) -> Result<(), StoreError> {
+        let committed: Target = self.keys.decrypt(
+            format!("destination:{}", order.id).as_bytes(),
+            &order.destination,
+        )?;
+        if &committed != target || order.offer.id != offer_id || order.refund_address != refund {
             return Err(StoreError::Conflict);
         }
-        self.checkout(order, receipt_token, return_token).await
+        Ok(())
     }
 
     async fn checkout(
@@ -220,9 +231,13 @@ impl Store {
     }
 
     async fn read_receipt(&self, order: Order, private: bool) -> Result<Receipt, StoreError> {
-        let now = sqlx::query_scalar::<_, DateTime<Utc>>("SELECT clock_timestamp()")
-            .fetch_one(&self.pool)
-            .await?;
+        let (now, pending_refund) = sqlx::query_as::<_, (DateTime<Utc>, i64)>(
+            "SELECT clock_timestamp(),LEAST(9223372036854775807,COALESCE(SUM(atoms),0))::bigint
+             FROM refund_jobs WHERE order_id=$1 AND state<>'refunded'",
+        )
+        .bind(order.id)
+        .fetch_one(&self.pool)
+        .await?;
         let can_pay = private
             && order.disposition == "open"
             && now < order.expires_at
@@ -251,6 +266,7 @@ impl Store {
             confirmed: xpi(order.confirmed_atoms),
             remaining: xpi((order.price_atoms - order.seen_atoms).max(0)),
             refunded: xpi(order.refunded_atoms),
+            pending_refund: xpi(pending_refund),
             expires_at: order.expires_at,
             expires_in_seconds: (order.expires_at - now).num_seconds().max(0),
             payment_address: can_pay.then_some(order.payment_address),
@@ -274,13 +290,23 @@ impl Store {
             }
         }
         for _ in 0..8 {
-            if !self.fulfill_one().await? {
-                break;
+            match self.fulfill_one().await {
+                Ok(true) => (),
+                Ok(false) => break,
+                Err(problem) => {
+                    error = Some(problem);
+                    break;
+                }
             }
         }
         for _ in 0..8 {
-            if !self.refund_one().await? {
-                break;
+            match self.refund_one().await {
+                Ok(true) => (),
+                Ok(false) => break,
+                Err(problem) => {
+                    error = Some(problem);
+                    break;
+                }
             }
         }
         error.map_or(Ok(()), Err)
@@ -516,7 +542,9 @@ impl Store {
             return Ok(false);
         };
         let Some(job) = sqlx::query_as::<_, Fulfillment>(
-            "SELECT state,provider_reference FROM fulfillment_jobs WHERE order_id=$1 AND state NOT IN ('delivered','failed') AND
+            "SELECT state,provider_reference,artifact_issued,
+                COALESCE(dispatch_started_at>clock_timestamp()-interval '5 minutes',false) AS can_replay_original
+              FROM fulfillment_jobs WHERE order_id=$1 AND state NOT IN ('delivered','failed') AND
                 due_at<=clock_timestamp() AND (lease_until IS NULL OR lease_until<=clock_timestamp()) FOR UPDATE",
         ).bind(id).fetch_optional(&mut *tx).await? else { return Ok(false); };
         let target: Target = self
@@ -532,7 +560,7 @@ impl Store {
         let outcome = if fresh_dispatch {
             match self.offers(&target).await {
                 Ok(options) if order.offer.permits(&target) && options.contains(&order.offer) => {
-                    if !self.start_dispatch(id, lease).await? {
+                    if !self.start_dispatch(id, lease, false).await? {
                         return Ok(true);
                     }
                     provider.submit(id, &target, &order.offer).await
@@ -551,16 +579,38 @@ impl Store {
                     return Err(problem);
                 }
             }
-        } else {
-            provider
-                .reconcile(id, &target, &order.offer, job.provider_reference.as_deref())
+        } else if let Some(reference) = job.provider_reference.as_deref() {
+            if job.artifact_issued {
+                provider
+                    .artifact(id, &target, &order.offer, reference)
+                    .await
+            } else {
+                provider
+                    .reconcile(id, &target, &order.offer, Some(reference))
+                    .await
+            }
+        } else if provider.supports_submission_replay()
+            && job.can_replay_original
+            && self
+                .offers(&target)
                 .await
+                .is_ok_and(|offers| offers.contains(&order.offer))
+            && self.start_dispatch(id, lease, true).await?
+        {
+            provider.recover_submission(id, &target, &order.offer).await
+        } else {
+            provider.reconcile(id, &target, &order.offer, None).await
         };
         self.finish_fulfillment(id, lease, outcome).await?;
         Ok(true)
     }
 
-    async fn start_dispatch(&self, id: Uuid, lease: Uuid) -> Result<bool, StoreError> {
+    async fn start_dispatch(
+        &self,
+        id: Uuid,
+        lease: Uuid,
+        recovery: bool,
+    ) -> Result<bool, StoreError> {
         let mut tx = self.pool.begin().await?;
         let Some(mut order) = sqlx::query_as::<_, Order>(
             "SELECT * FROM orders WHERE id=$1 AND NOT incident FOR UPDATE",
@@ -571,9 +621,18 @@ impl Store {
         else {
             return Ok(false);
         };
-        let current = sqlx::query_scalar::<_, Uuid>("SELECT lease FROM fulfillment_jobs
-             WHERE order_id=$1 AND lease=$2 AND state='pending' AND lease_until>clock_timestamp() FOR UPDATE")
-            .bind(id).bind(lease).fetch_optional(&mut *tx).await?;
+        let current = sqlx::query_scalar::<_, Uuid>(
+            "SELECT lease FROM fulfillment_jobs
+             WHERE order_id=$1 AND lease=$2 AND lease_until>clock_timestamp() AND
+               CASE WHEN $3 THEN state IN ('started','reconcile') AND provider_reference IS NULL
+                  AND dispatch_started_at>clock_timestamp()-interval '5 minutes'
+               ELSE state='pending' END FOR UPDATE",
+        )
+        .bind(id)
+        .bind(lease)
+        .bind(recovery)
+        .fetch_optional(&mut *tx)
+        .await?;
         if current.is_none() {
             return Ok(false);
         }
@@ -584,11 +643,14 @@ impl Store {
         }
         let changed = sqlx::query(
             "UPDATE fulfillment_jobs SET state='started',
-              lease_until=clock_timestamp()+interval '45 seconds'
-              WHERE order_id=$1 AND lease=$2 AND state='pending' AND lease_until>clock_timestamp()",
+              lease_until=clock_timestamp()+interval '45 seconds',
+              dispatch_started_at=COALESCE(dispatch_started_at,clock_timestamp())
+              WHERE order_id=$1 AND lease=$2 AND lease_until>clock_timestamp()
+                AND (NOT $3 OR dispatch_started_at>clock_timestamp()-interval '5 minutes')",
         )
         .bind(id)
         .bind(lease)
+        .bind(recovery)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -606,11 +668,25 @@ impl Store {
             .bind(id)
             .fetch_one(&mut *tx)
             .await?;
-        let updated = sqlx::query_scalar::<_, bool>(
-            "SELECT artifact_issued FROM fulfillment_jobs WHERE order_id=$1 AND lease=$2 FOR UPDATE",
+        let updated = sqlx::query_as::<_, (bool, Option<String>)>(
+            "SELECT artifact_issued,provider_reference FROM fulfillment_jobs WHERE order_id=$1 AND lease=$2 FOR UPDATE",
         ).bind(id).bind(lease).fetch_optional(&mut *tx).await?;
-        let Some(mut artifact_issued) = updated else {
+        let Some((mut artifact_issued, known_reference)) = updated else {
             return Ok(());
+        };
+        let next_reference = match &outcome {
+            Outcome::Pending { reference, .. } | Outcome::Delivered { reference, .. } => {
+                Some(reference)
+            }
+            _ => None,
+        };
+        let outcome = if known_reference
+            .as_ref()
+            .is_some_and(|known| next_reference.is_some_and(|received| received != known))
+        {
+            Outcome::Unknown
+        } else {
+            outcome
         };
         let (job_state, reference) = match outcome {
             Outcome::Delivered {
@@ -654,7 +730,7 @@ impl Store {
                 ("reconcile", None)
             }
         };
-        sqlx::query("UPDATE fulfillment_jobs SET state=$2,provider_reference=COALESCE($3,provider_reference),
+        sqlx::query("UPDATE fulfillment_jobs SET state=$2,provider_reference=COALESCE(provider_reference,$3),
                      lease=NULL, lease_until=NULL, due_at=clock_timestamp()+interval '2 seconds',artifact_issued=$4 WHERE order_id=$1")
             .bind(id).bind(job_state).bind(reference).bind(artifact_issued).execute(&mut *tx).await?;
         save_progress(&mut tx, &order).await?;
@@ -669,11 +745,17 @@ impl Store {
     async fn refund_one(&self) -> Result<bool, StoreError> {
         let mut tx = self.pool.begin().await?;
         let Some(job) = sqlx::query_as::<_, Refund>(
-            "SELECT r.* FROM refund_jobs r JOIN orders o ON o.id=r.order_id WHERE r.state<>'refunded'
-              AND NOT o.incident AND r.due_at<=clock_timestamp()
+            "SELECT r.* FROM refund_jobs r JOIN orders o ON o.id=r.order_id WHERE (
+                r.state<>'refunded' OR r.monitor_until>clock_timestamp()
+              ) AND NOT o.incident AND r.due_at<=clock_timestamp()
               AND (r.lease_until IS NULL OR r.lease_until<=clock_timestamp())
-              ORDER BY r.due_at LIMIT 1 FOR UPDATE OF r SKIP LOCKED",
-        ).fetch_optional(&mut *tx).await? else { return Ok(false); };
+              ORDER BY (r.state='refunded'),r.due_at LIMIT 1 FOR UPDATE OF r SKIP LOCKED",
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(false);
+        };
         let lease = Uuid::new_v4();
         sqlx::query("UPDATE refund_jobs SET lease=$2,lease_until=clock_timestamp()+interval '45 seconds' WHERE id=$1")
             .bind(job.id).bind(lease).execute(&mut *tx).await?;
@@ -692,11 +774,20 @@ impl Store {
             Err(_) => "reconcile",
         };
         let changed = sqlx::query(
-            "UPDATE refund_jobs SET state=$3,lease=NULL,lease_until=NULL,due_at=clock_timestamp()+interval '3 seconds'
+            "UPDATE refund_jobs SET state=$3,lease=NULL,lease_until=NULL,
+              due_at=clock_timestamp()+CASE WHEN $3='refunded' THEN interval '30 seconds' ELSE interval '3 seconds' END,
+              monitor_until=CASE WHEN $3='refunded' THEN COALESCE(monitor_until,clock_timestamp()+interval '24 hours')
+                ELSE monitor_until END
               WHERE id=$1 AND lease=$2",
         ).bind(job.id).bind(lease).bind(new_state).execute(&mut *tx).await?;
-        if changed.rows_affected() == 1 && new_state == "refunded" {
-            order.refunded_atoms = order.refunded_atoms.saturating_add(job.atoms);
+        if changed.rows_affected() == 1 {
+            order.refunded_atoms = sqlx::query_scalar::<_, i64>(
+                "SELECT LEAST(9223372036854775807,COALESCE(SUM(atoms),0))::bigint
+                  FROM refund_jobs WHERE order_id=$1 AND state='refunded'",
+            )
+            .bind(order.id)
+            .fetch_one(&mut *tx)
+            .await?;
             if order.disposition == "refund" {
                 let pending: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM refund_jobs WHERE order_id=$1 AND state <> 'refunded')")
                     .bind(order.id).fetch_one(&mut *tx).await?;
@@ -745,6 +836,7 @@ impl Store {
                     && coin.canonical
                     && coin.confirmations >= self.confirmations
             }) {
+                self.replan_unprepared_refund(job, lease).await?;
                 return Err(ChainError.into());
             }
             inputs.push(RefundInput { txid, vout, atoms });
@@ -777,6 +869,77 @@ impl Store {
             return Err(ChainError.into());
         }
         Ok(self.chain.broadcast_refund(&refund).await?)
+    }
+
+    async fn replan_unprepared_refund(&self, job: &Refund, lease: Uuid) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let mut order = sqlx::query_as::<_, Order>("SELECT * FROM orders WHERE id=$1 FOR UPDATE")
+            .bind(job.order_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let unlocked = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM refund_jobs WHERE id=$1 AND order_id=$2 AND lease=$3 AND
+              lease_until>clock_timestamp() AND payload IS NULL AND broadcast_id IS NULL
+              AND state IN ('pending','reconcile') FOR UPDATE",
+        )
+        .bind(job.id)
+        .bind(order.id)
+        .bind(lease)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if unlocked.is_none() || order.incident {
+            return Ok(());
+        }
+
+        self.observe_locked(&mut tx, &mut order).await?;
+        let invalid: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM refund_inputs r JOIN chain_outputs o
+               ON (r.chain_profile,r.txid,r.vout)=(o.chain_profile,o.txid,o.vout)
+               WHERE r.job_id=$1 AND (NOT o.canonical OR o.confirmations<$2))",
+        )
+        .bind(job.id)
+        .bind(self.confirmations)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !invalid {
+            tx.commit().await?;
+            return Ok(());
+        }
+
+        // All three deletions occur under the order and old job locks. A previous lease
+        // whose signer is still running cannot persist or broadcast after losing that job.
+        sqlx::query("DELETE FROM refund_fee_reservations WHERE job_id=$1")
+            .bind(job.id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM refund_inputs WHERE job_id=$1")
+            .bind(job.id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM refund_jobs WHERE id=$1")
+            .bind(job.id)
+            .execute(&mut *tx)
+            .await?;
+
+        if !order.incident {
+            let coins = self.coins(&mut tx, &order).await?;
+            self.enqueue_refunds(&mut tx, &mut order, &coins).await?;
+            if order.disposition == "refund" {
+                let pending: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM refund_jobs WHERE order_id=$1 AND state<>'refunded')")
+                    .bind(order.id).fetch_one(&mut *tx).await?;
+                order.state = if pending {
+                    "refund_pending"
+                } else if order.refunded_atoms > 0 {
+                    "refunded"
+                } else {
+                    "expired"
+                }
+                .into();
+            }
+            save_progress(&mut tx, &order).await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 }
 

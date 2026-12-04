@@ -62,6 +62,73 @@ impl EsimAccessProvider {
             .map_err(|_| ProviderError)
     }
 
+    async fn place_order(
+        &self,
+        order: Uuid,
+        target: &Target,
+        offer: &Offer,
+        recovery: bool,
+    ) -> Outcome {
+        let Ok(price) = offer.denomination.parse::<u64>() else {
+            return if recovery {
+                Outcome::Unknown
+            } else {
+                Outcome::Refused
+            };
+        };
+        if offer.provider != "esim_access" || !offer.permits(target) || price == 0 {
+            return if recovery {
+                Outcome::Unknown
+            } else {
+                Outcome::Refused
+            };
+        }
+        let result = self
+            .post(
+                "esim/order",
+                json!({
+                    "transactionId": order, "amount": price,
+                    "packageInfoList": [{"packageCode": offer.sku, "count": 1, "price": price}],
+                }),
+            )
+            .await;
+        let Ok(record) = result else {
+            return Outcome::Unknown;
+        };
+        if record.get("success").and_then(Value::as_bool) == Some(false)
+            && matches!(
+                record.get("errorCode").and_then(Value::as_str),
+                Some("200005" | "200006")
+            )
+        {
+            return if recovery {
+                Outcome::Unknown
+            } else {
+                Outcome::Refused
+            };
+        }
+        if record.get("success").and_then(Value::as_bool) != Some(true) {
+            return Outcome::Unknown;
+        }
+        if record
+            .pointer("/obj/transactionId")
+            .is_some_and(|value| value.as_str() != Some(order.to_string().as_str()))
+        {
+            return Outcome::Unknown;
+        }
+        let order_ref = record
+            .pointer("/obj/orderNo")
+            .and_then(Value::as_str)
+            .and_then(reference);
+        match order_ref {
+            Some(reference) => Outcome::Pending {
+                reference,
+                artifact_pending: true,
+            },
+            None => Outcome::Unknown,
+        }
+    }
+
     async fn check_order(&self, reference: String) -> Outcome {
         let record = self
             .post(
@@ -171,43 +238,17 @@ impl TopUpProvider for EsimAccessProvider {
     }
 
     async fn submit(&self, order: Uuid, target: &Target, offer: &Offer) -> Outcome {
-        let Ok(price) = offer.denomination.parse::<u64>() else {
-            return Outcome::Refused;
-        };
-        if offer.provider != "esim_access" || !offer.permits(target) || price == 0 {
-            return Outcome::Refused;
-        }
-        let result = self
-            .post(
-                "esim/order",
-                json!({
-                    "transactionId": order, "amount": price,
-                    "packageInfoList": [{"packageCode": offer.sku, "count": 1, "price": price}],
-                }),
-            )
-            .await;
-        let Ok(record) = result else {
-            return Outcome::Unknown;
-        };
-        if record.get("success").and_then(Value::as_bool) == Some(false)
-            && matches!(
-                record.get("errorCode").and_then(Value::as_str),
-                Some("200005" | "200006")
-            )
-        {
-            return Outcome::Refused;
-        }
-        if record.get("success").and_then(Value::as_bool) != Some(true) {
-            return Outcome::Unknown;
-        }
-        let order_ref = record
-            .pointer("/obj/orderNo")
-            .and_then(Value::as_str)
-            .and_then(reference);
-        match order_ref {
-            Some(reference) => self.check_order(reference).await,
-            None => Outcome::Unknown,
-        }
+        self.place_order(order, target, offer, false).await
+    }
+
+    fn supports_submission_replay(&self) -> bool {
+        true
+    }
+
+    async fn recover_submission(&self, order: Uuid, target: &Target, offer: &Offer) -> Outcome {
+        // eSIM Access Order Profiles treats the same transactionId as the same request.
+        // The outbox bounds replays and the committed SKU, quantity and price are immutable.
+        self.place_order(order, target, offer, true).await
     }
 
     async fn reconcile(
@@ -218,6 +259,22 @@ impl TopUpProvider for EsimAccessProvider {
         transfer: Option<&str>,
     ) -> Outcome {
         match transfer.and_then(reference) {
+            Some(reference) => Outcome::Pending {
+                reference,
+                artifact_pending: true,
+            },
+            None => Outcome::Unknown,
+        }
+    }
+
+    async fn artifact(
+        &self,
+        _order: Uuid,
+        _target: &Target,
+        _offer: &Offer,
+        transfer: &str,
+    ) -> Outcome {
+        match reference(transfer) {
             Some(reference) => self.check_order(reference).await,
             None => Outcome::Unknown,
         }
@@ -248,5 +305,90 @@ mod tests {
             record["location"] = json!(blocked);
             assert!(package(&target, &record).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+    use axum::{
+        Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::post,
+    };
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Default)]
+    struct Fixture {
+        orders: Mutex<Vec<Value>>,
+        artifact_reads: AtomicUsize,
+    }
+
+    #[tokio::test]
+    async fn lost_reply_replays_the_same_order_once_and_defers_artifact_read() {
+        let fixture = Arc::new(Fixture::default());
+        let app = Router::new()
+            .route("/api/v1/open/esim/order", post(|State(fixture): State<Arc<Fixture>>, Json(body): Json<Value>| async move {
+                let mut orders = fixture.orders.lock().unwrap();
+                orders.push(body.clone());
+                if orders.len() == 1 {
+                    // Accepted at the vendor, but its successful response body was lost.
+                    return (StatusCode::OK, "").into_response();
+                }
+                assert_eq!(orders[0], body);
+                Json(json!({"success":true,"obj":{"orderNo":"accepted-42","transactionId":body["transactionId"]}})).into_response()
+            }))
+            .route("/api/v1/open/esim/query", post(|State(fixture): State<Arc<Fixture>>, Json(body): Json<Value>| async move {
+                assert_eq!(body["orderNo"], "accepted-42");
+                fixture.artifact_reads.fetch_add(1, Ordering::SeqCst);
+                Json(json!({"success":true,"obj":{"esimList":[{"ac":"LPA:1$fixture.example.test$CODE-42"}]}}))
+            }))
+            .with_state(fixture.clone());
+        let incoming = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}/api/v1/open/", incoming.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(incoming, app).await.unwrap() });
+        let mut adapter = EsimAccessProvider::new(
+            crate::config::http_client().unwrap(),
+            "fixture-id".into(),
+            "fixture-secret".into(),
+        );
+        adapter.origin = Url::parse(&origin).unwrap();
+        let target = Target {
+            category: Category::Esim,
+            country: "KE".into(),
+            account: None,
+        };
+        let offer = package(
+            &target,
+            &json!({
+                "location":"KE", "currencyCode":"USD", "packageCode":"XK-12",
+                "name":"East Africa data", "duration":7, "durationUnit":"DAY", "price":15900,
+            }),
+        )
+        .unwrap();
+        let id = Uuid::new_v4();
+        assert!(matches!(
+            adapter.submit(id, &target, &offer).await,
+            Outcome::Unknown
+        ));
+        assert!(matches!(
+            adapter.reconcile(id, &target, &offer, None).await,
+            Outcome::Unknown
+        ));
+        let calls = fixture.orders.lock().unwrap().len();
+        assert_eq!(calls, 1);
+        assert!(
+            matches!(adapter.recover_submission(id, &target, &offer).await,
+            Outcome::Pending { reference, artifact_pending: true } if reference == "accepted-42")
+        );
+        assert_eq!(fixture.artifact_reads.load(Ordering::SeqCst), 0);
+        assert!(
+            matches!(adapter.artifact(id, &target, &offer, "accepted-42").await,
+            Outcome::Delivered { delivery: Delivery::Esim { lpa }, .. } if lpa == "LPA:1$fixture.example.test$CODE-42")
+        );
+        assert_eq!(fixture.orders.lock().unwrap().len(), 2);
+        assert_eq!(fixture.artifact_reads.load(Ordering::SeqCst), 1);
+        server.abort();
     }
 }

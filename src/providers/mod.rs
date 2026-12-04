@@ -37,6 +37,24 @@ pub trait TopUpProvider: Send + Sync {
         offer: &Offer,
         reference: Option<&str>,
     ) -> Outcome;
+    fn supports_submission_replay(&self) -> bool {
+        false
+    }
+    /// Resolve ambiguity after the original paid request. Only an adapter with a documented
+    /// same-key replay contract may submit the original request in this bounded window.
+    async fn recover_submission(&self, order: Uuid, target: &Target, offer: &Offer) -> Outcome {
+        self.reconcile(order, target, offer, None).await
+    }
+    /// Read a protected deliverable only once the issuer/reference transition is durable.
+    async fn artifact(
+        &self,
+        order: Uuid,
+        target: &Target,
+        offer: &Offer,
+        reference: &str,
+    ) -> Outcome {
+        self.reconcile(order, target, offer, Some(reference)).await
+    }
 }
 
 /// A travel data provider offering eSIM profiles and activation details.

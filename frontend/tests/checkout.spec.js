@@ -170,3 +170,33 @@ test('the checkout stays stable on a slow 320 px lookup and compresses the initi
   await expect(page.getByRole('heading', { name: 'Choose a bundle' })).toBeVisible();
   expect(await page.evaluate(() => window.checkoutShift)).toBeLessThanOrEqual(0.02);
 });
+
+test('airtime clears hidden country and commits only a verified carrier correction', async ({ page, request }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Utilities', exact: true }).click();
+  await page.locator('#country').selectOption('KE');
+  await page.getByRole('button', { name: 'Airtime & data', exact: true }).click();
+  await page.getByLabel('Number receiving the top-up').fill('+263 77 123 7770');
+  const lookup = page.waitForRequest((item) => item.url().endsWith('/api/offers'));
+  await page.getByRole('button', { name: 'Find options' }).click();
+  expect((await lookup).postDataJSON().country).toBeNull();
+  const brand = page.getByLabel('Mobile carrier');
+  await expect(brand).toHaveValue('Econet');
+  await expect(brand.locator('option')).toHaveText(['Econet', 'NetOne']);
+  await brand.selectOption('NetOne');
+  await page.getByRole('radio', { name: /500 MB mobile data.*NetOne/ }).check();
+  await page.getByLabel('Address for an XPI refund').fill(refund);
+  await page.getByRole('button', { name: 'Get XPI quote' }).click();
+  await expect(page.getByText(/NetOne.*ZW/)).toBeVisible();
+
+  for (const [country, error] of [
+    ['IR', 'This destination is unavailable.'],
+    ['KE', 'The phone number does not match the selected country.'],
+  ]) {
+    const response = await request.post('/api/offers', {
+      data: { category: 'airtime', phone: '+263771237770', country },
+    });
+    expect(response.status()).toBe(422);
+    expect((await response.json()).error).toBe(error);
+  }
+});

@@ -60,6 +60,8 @@ pub struct QualifiedSku {
     pub cost_usd: String,
     pub utility_verify_path: Option<String>,
     pub utility_token_field: Option<String>,
+    /// The operator has verified closed-loop redemption and a single code with no separate PIN.
+    pub gift_code_only: bool,
 }
 
 pub struct ReloadlyProvider {
@@ -173,6 +175,7 @@ impl ReloadlyProvider {
     fn qualified_offer(&self, target: &Target, sku: &QualifiedSku) -> Option<Offer> {
         if target.country != sku.country
             || self.product.category() != target.category
+            || (matches!(self.product, Product::GiftCard) && !sku.gift_code_only)
             || positive_decimal(&sku.cost_usd).is_err()
             || positive_decimal(&sku.denomination_usd).is_err()
         {
@@ -226,10 +229,31 @@ impl ReloadlyProvider {
                         }))
             }
             Product::GiftCard => {
+                if !sku.gift_code_only {
+                    return Ok(false);
+                }
                 let product = self
                     .request(Method::GET, &format!("products/{}", sku.id), None)
                     .await?;
                 Ok(product.get("productId").and_then(number) == Some(sku.id)
+                    && ["pinRequired", "redemptionPinRequired", "requiresPin"]
+                        .iter()
+                        .all(|key| {
+                            product
+                                .get(*key)
+                                .is_none_or(|value| value.as_bool() == Some(false))
+                        })
+                    && product
+                        .get("productAdditionalRequirements")
+                        .is_none_or(|value| {
+                            value.is_null()
+                                || value.as_object().is_some_and(|requirements| {
+                                    requirements.is_empty()
+                                        || requirements.values().all(|field| {
+                                            field.is_null() || field.as_bool() == Some(false)
+                                        })
+                                })
+                        })
                     && product.pointer("/country/isoName").and_then(Value::as_str)
                         == Some(&target.country)
                     && product.get("senderCurrencyCode").and_then(Value::as_str) == Some("USD")
@@ -278,7 +302,7 @@ impl ReloadlyProvider {
         }
     }
 
-    async fn outcome(&self, record: Value, sku: &QualifiedSku) -> Outcome {
+    fn outcome(&self, record: Value, sku: &QualifiedSku) -> Outcome {
         let Some(reference) = record.get("transactionId").and_then(reference) else {
             return Outcome::Unknown;
         };
@@ -299,27 +323,7 @@ impl ReloadlyProvider {
                         .map(|token| Delivery::Utility {
                             token: token.into(),
                         }),
-                    Product::GiftCard => {
-                        let codes = self
-                            .request(
-                                Method::GET,
-                                &format!("orders/transactions/{reference}/cards"),
-                                None,
-                            )
-                            .await;
-                        codes.ok().and_then(|value| {
-                            value
-                                .as_array()
-                                .filter(|entries| entries.len() == 1)
-                                .and_then(|entries| {
-                                    entries[0]
-                                        .get("cardNumber")
-                                        .or_else(|| entries[0].get("code"))
-                                })
-                                .and_then(Value::as_str)
-                                .map(|code| Delivery::Giftcard { code: code.into() })
-                        })
-                    }
+                    Product::GiftCard => None,
                 };
                 if let Some(delivery) = delivery {
                     Outcome::Delivered {
@@ -429,7 +433,7 @@ impl TopUpProvider for ReloadlyProvider {
             return Outcome::Refused;
         };
         match self.request(Method::POST, path, Some(body)).await {
-            Ok(record) => self.outcome(record, sku).await,
+            Ok(record) => self.outcome(record, sku),
             Err(_) => Outcome::Unknown,
         }
     }
@@ -474,8 +478,63 @@ impl TopUpProvider for ReloadlyProvider {
                 })
         };
         match records {
-            Some(record) => self.outcome(record, sku).await,
+            Some(record) => self.outcome(record, sku),
             None => Outcome::Unknown,
+        }
+    }
+
+    async fn artifact(
+        &self,
+        order: Uuid,
+        target: &Target,
+        offer: &Offer,
+        transfer: &str,
+    ) -> Outcome {
+        if !matches!(self.product, Product::GiftCard) {
+            return self.reconcile(order, target, offer, Some(transfer)).await;
+        }
+        if self.sku(target, offer).is_none() {
+            return Outcome::Unknown;
+        }
+        let Some(reference) = reference(&Value::String(transfer.into())) else {
+            return Outcome::Unknown;
+        };
+        let codes = self
+            .request(
+                Method::GET,
+                &format!("orders/transactions/{reference}/cards"),
+                None,
+            )
+            .await;
+        let delivery = codes.ok().and_then(|value| {
+            let [entry] = value.as_array()?.as_slice() else {
+                return None;
+            };
+            if ["pin", "pinCode", "cardPin", "securityCode"]
+                .iter()
+                .any(|key| {
+                    entry
+                        .get(*key)
+                        .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
+                })
+            {
+                return None;
+            }
+            let code = entry
+                .get("cardNumber")
+                .or_else(|| entry.get("code"))?
+                .as_str()?;
+            Some(Delivery::Giftcard { code: code.into() })
+        });
+        match delivery {
+            Some(delivery) => Outcome::Delivered {
+                reference,
+                delivery,
+            },
+            None => Outcome::Pending {
+                reference,
+                artifact_pending: true,
+            },
         }
     }
 }
@@ -493,6 +552,8 @@ mod tests {
 
     struct Fixture {
         requests: Mutex<Vec<Value>>,
+        artifact_reads: std::sync::atomic::AtomicUsize,
+        requires_pin: std::sync::atomic::AtomicBool,
         order: Uuid,
     }
 
@@ -500,14 +561,17 @@ mod tests {
     async fn gift_purchase_and_code_retrieval_are_distinct_requests() {
         let capture = Arc::new(Fixture {
             requests: Mutex::new(Vec::new()),
+            artifact_reads: std::sync::atomic::AtomicUsize::new(0),
+            requires_pin: std::sync::atomic::AtomicBool::new(false),
             order: Uuid::new_v4(),
         });
         let app = Router::new()
             .route("/oauth/token", post(|| async { Json(json!({"access_token":"fixture-token", "expires_in":3600})) }))
-            .route("/products/55", get(|| async {
+            .route("/products/55", get(|State(state): State<Arc<Fixture>>| async move {
                 Json(json!({
                     "productId":55, "country":{"isoName":"US"}, "senderCurrencyCode":"USD",
                     "recipientCurrencyCode":"USD", "fixedRecipientDenominations":[10],
+                    "pinRequired":state.requires_pin.load(std::sync::atomic::Ordering::SeqCst)
                 }))
             }))
             .route("/orders", post(|State(state): State<Arc<Fixture>>, headers: HeaderMap, Json(body): Json<Value>| async move {
@@ -515,7 +579,8 @@ mod tests {
                 state.requests.lock().unwrap().push(body);
                 Json(json!({"transactionId":22, "status":"SUCCESSFUL", "customIdentifier":state.order}))
             }))
-            .route("/orders/transactions/22/cards", get(|| async {
+            .route("/orders/transactions/22/cards", get(|State(state): State<Arc<Fixture>>| async move {
+                state.artifact_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 (StatusCode::OK, Json(json!([{"cardNumber":"SIMULATED-CODE"}])))
             }))
             .with_state(capture.clone());
@@ -532,6 +597,7 @@ mod tests {
             cost_usd: "9.75".into(),
             utility_verify_path: None,
             utility_token_field: None,
+            gift_code_only: true,
         };
         let mut provider = ReloadlyProvider::new(
             sdk,
@@ -550,9 +616,37 @@ mod tests {
         };
         let offer = provider.offers(&target).await.unwrap().remove(0);
         assert_eq!(offer.usd, "9.75");
-        let artifact = provider.submit(capture.order, &target, &offer).await;
+        let issuance = provider.submit(capture.order, &target, &offer).await;
+        assert!(
+            matches!(issuance, Outcome::Pending { ref reference, artifact_pending: true } if reference == "22")
+        );
+        assert_eq!(
+            capture
+                .artifact_reads
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        let artifact = provider
+            .artifact(capture.order, &target, &offer, "22")
+            .await;
         assert!(
             matches!(artifact, Outcome::Delivered { delivery: Delivery::Giftcard { code }, .. } if code == "SIMULATED-CODE")
+        );
+        assert_eq!(
+            capture
+                .artifact_reads
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        capture
+            .requires_pin
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(provider.offers(&target).await.unwrap().is_empty());
+        provider.qualified[0].gift_code_only = false;
+        assert!(
+            provider
+                .qualified_offer(&target, &provider.qualified[0])
+                .is_none()
         );
         let calls = capture.requests.lock().unwrap();
         assert_eq!(
@@ -576,6 +670,7 @@ mod tests {
             cost_usd: "10".into(),
             utility_verify_path: None,
             utility_token_field: None,
+            gift_code_only: false,
         };
         let sdk = crate::config::http_client().unwrap();
         let provider = ReloadlyProvider::new(

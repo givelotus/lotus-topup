@@ -31,6 +31,11 @@ const remember = ref(false);
 const recents = ref([]);
 const offer = ref('');
 const offers = ref(null);
+const chosenCarrier = ref('');
+const carriers = computed(() => category.value === 'airtime' && offers.value
+  ? [...new Set(offers.value.options.map((option) => option.supplier))] : []);
+const visibleOffers = computed(() => (offers.value?.options || [])
+  .filter((option) => !chosenCarrier.value || option.supplier === chosenCarrier.value));
 const config = ref(null);
 const receipt = ref(null);
 const activePath = ref(null);
@@ -107,6 +112,7 @@ function resetOffers() {
   lookupSerial += 1;
   offers.value = null;
   offer.value = '';
+  chosenCarrier.value = '';
   error.value = '';
   busy.value = false;
   submitKey = null;
@@ -118,7 +124,7 @@ watch([category, phone, meter, country], resetOffers, { flush: 'sync' });
 function destination() {
   return {
     category: category.value,
-    country: country.value || null,
+    country: category.value === 'airtime' ? null : country.value || null,
     phone: category.value === 'airtime' ? phone.value.trim() : null,
     meter: category.value === 'utility' ? meter.value.trim() : null,
   };
@@ -154,6 +160,7 @@ async function findOffers() {
     if (lookupSerial !== serial) return;
     rememberNumber();
     offers.value = list;
+    chosenCarrier.value = carriers.value[0] || '';
     offer.value = '';
     await nextTick();
     offersHeading.value?.focus();
@@ -374,8 +381,14 @@ onUnmounted(() => {
           <p class="masked"><bdi>{{ displayDestination(offers.target) }}</bdi></p>
           <p v-if="!offers.options.length">Check the destination or choose another category.</p>
           <form v-else @submit.prevent="quote">
+            <div v-if="carriers.length > 1" class="field">
+              <label for="carrier">Mobile carrier</label>
+              <select id="carrier" v-model="chosenCarrier" :disabled="busy" @change="offer = ''">
+                <option v-for="carrier in carriers" :key="carrier">{{ carrier }}</option>
+              </select>
+            </div>
             <fieldset class="choices" aria-label="Available options" :disabled="busy">
-              <label v-for="item in offers.options" :key="item.id" class="choice">
+              <label v-for="item in visibleOffers" :key="item.id" class="choice">
                 <input v-model="offer" type="radio" name="offer" :value="item.id" required>
                 <span><strong>{{ item.product }}</strong><small>{{ item.supplier }}{{ item.validity ? ` · ${item.validity}` : '' }}</small></span>
                 <span v-if="category === 'esim' && item.coverage.length > 1" class="coverage">{{ item.coverage.map(displayDestination).join(', ') }}</span>
@@ -410,6 +423,7 @@ onUnmounted(() => {
           </div>
           <p class="message" :class="{ delivered: receipt.status === 'delivered' }" role="status" aria-live="polite">{{ statusText }}</p>
           <p v-if="receipt.status === 'delivered' && receipt.refunded !== '0'" class="helper">Excess returned: <bdi>{{ receipt.refunded }} XPI</bdi>.</p>
+          <p v-if="receipt.status === 'delivered' && receipt.pending_refund !== '0'" class="helper" role="status">Excess refund in progress: <bdi>{{ receipt.pending_refund }} XPI</bdi>.</p>
 
           <div v-if="receipt.refund_address" class="save">
             <button type="button" class="button secondary"

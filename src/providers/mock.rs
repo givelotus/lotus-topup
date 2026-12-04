@@ -85,6 +85,17 @@ impl<const KIND: u8> MockProvider<KIND> {
                     Some("7 days"),
                 );
                 add("airtime-2", "$2 airtime for calls", carrier, "2.00", None);
+
+                // One fixture number has a separately verified ported-carrier offer.
+                if national == "+263771237770" {
+                    add(
+                        "netone-ported-data-500",
+                        "500 MB mobile data",
+                        "NetOne",
+                        "1.00",
+                        Some("7 days"),
+                    );
+                }
             }
             Category::Utility => {
                 let biller = match iso {
