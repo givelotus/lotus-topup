@@ -17,16 +17,15 @@ use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::{BroadcastStatus, Chain, ChainError, PreparedRefund, RefundInput, RefundLease};
+use super::{
+    BroadcastStatus, Chain, ChainError, NetworkProfile, PaymentSnapshot, PreparedRefund,
+    RefundInput, RefundLease,
+};
 use crate::{
     crypto::Keys,
     model::{MAX_ATOMS, PaymentOutput},
 };
 
-const RPC_GENESIS: &str = "1974af31d01f0a6fdc73ce1d3cd26074a3581bf5fdb137bcff96739339917afe";
-const INDEX_GENESIS: &str = "fe7a9139937396ffbc37b1fdf51b58a37460d23c1dce73dc6f0a1fd031af7419";
-const INDEX_PROFILE: &str = "79cfff930f7bf113d3f301ea962e090aa4da1c2ed04c54ecb91096a33fae3d96";
-const CHAIN_ID: Hash32 = [0; 32];
 const ZERO_TOKEN: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 const EXPLORER: &str = "v2/explorer/v1/";
 const MAX_MEMPOOL_TRANSACTIONS: usize = 256;
@@ -39,6 +38,8 @@ const COINBASE_MATURITY: i32 = 100;
 pub struct NativeChain {
     pool: PgPool,
     keys: Keys,
+    profile: &'static NetworkProfile,
+    signing_chain: Hash32,
     http: Client,
     rpc: RpcClient,
     explorer: Url,
@@ -134,6 +135,12 @@ struct NetworkInfo {
 }
 
 #[derive(Deserialize)]
+struct ChainStatus {
+    chain: String,
+    initialblockdownload: bool,
+}
+
+#[derive(Deserialize)]
 struct IndexedTransaction {
     txid: String,
     status: String,
@@ -158,7 +165,14 @@ fn fixture_url(raw: &str) -> Result<Url, ChainError> {
     if url.scheme() != "http"
         || !matches!(
             url.host_str(),
-            Some("127.0.0.1" | "localhost" | "[::1]" | "lotusd" | "host.docker.internal")
+            Some(
+                "127.0.0.1"
+                    | "localhost"
+                    | "[::1]"
+                    | "lotusd"
+                    | "testnet-node"
+                    | "host.docker.internal"
+            )
         )
         || url.port().is_none()
         || url.path() != "/"
@@ -197,22 +211,27 @@ fn height(raw: &str) -> Result<i32, ChainError> {
 
 impl View {
     fn height(&self) -> Result<i32, ChainError> {
-        if self.chain_id != ZERO_TOKEN
-            || self.genesis != INDEX_GENESIS
-            || self.profile_id != INDEX_PROFILE
+        height(&self.height)
+    }
+
+    fn validate(&self, profile: &NetworkProfile) -> Result<(), ChainError> {
+        if self.chain_id != profile.chain_id
+            || self.genesis != profile.index_genesis
+            || self.profile_id != profile.index_profile
             || self.service_epoch.is_empty()
             || self.generation.parse::<u64>().is_err()
         {
             return Err(ChainError);
         }
         hash32(&self.tip)?;
-        height(&self.height)
+        self.height()?;
+        Ok(())
     }
 }
 
 impl<T> Envelope<T> {
-    fn validate(&self) -> Result<(), ChainError> {
-        self.snapshot.height()?;
+    fn validate(&self, profile: &NetworkProfile) -> Result<(), ChainError> {
+        self.snapshot.validate(profile)?;
         if self.api_version != "1"
             || self.snapshot_token.is_empty()
             || self.snapshot_token.len() > 2048
@@ -226,8 +245,12 @@ impl<T> Envelope<T> {
         Ok(())
     }
 
-    fn match_snapshot(&self, anchor: &Envelope<CheckpointBlock>) -> Result<(), ChainError> {
-        self.validate()?;
+    fn match_snapshot(
+        &self,
+        anchor: &Envelope<CheckpointBlock>,
+        profile: &NetworkProfile,
+    ) -> Result<(), ChainError> {
+        self.validate(profile)?;
         if self.snapshot != anchor.snapshot || self.snapshot_token != anchor.snapshot_token {
             return Err(ChainError);
         }
@@ -235,10 +258,10 @@ impl<T> Envelope<T> {
     }
 }
 
-fn regtest_address(value: &str) -> Result<Address, ChainError> {
+fn chain_address(value: &str, network: Network) -> Result<Address, ChainError> {
     Address::decode(value)
         .ok()
-        .filter(|address| address.network == Network::Regtest && address.encode() == value)
+        .filter(|address| address.network == network && address.encode() == value)
         .ok_or(ChainError)
 }
 
@@ -246,14 +269,34 @@ impl NativeChain {
     pub async fn from_env(
         pool: PgPool,
         keys: Keys,
-        _http: Client,
+        profile: &'static NetworkProfile,
         confirmations: i32,
     ) -> Result<Self, ChainError> {
-        let rpc_url = fixture_url(&from_env("LOTUS_REGTEST_RPC_URL")?)?;
-        let explorer = fixture_url(&from_env("LOTUS_REGTEST_CHRONIK_URL")?)?;
-        let checkpoint = from_env("LOTUS_REGTEST_BLOCK_ONE")?;
+        let testnet = profile.address_network == Network::Testnet;
+        let (rpc_name, chronik_name, user_name, pass_name) = if testnet {
+            (
+                "LOTUS_TESTNET_RPC_URL",
+                "LOTUS_TESTNET_CHRONIK_URL",
+                "LOTUS_TESTNET_RPC_USER",
+                "LOTUS_TESTNET_RPC_PASSWORD",
+            )
+        } else {
+            (
+                "LOTUS_REGTEST_RPC_URL",
+                "LOTUS_REGTEST_CHRONIK_URL",
+                "LOTUS_REGTEST_RPC_USER",
+                "LOTUS_REGTEST_RPC_PASSWORD",
+            )
+        };
+        let rpc_url = fixture_url(&from_env(rpc_name)?)?;
+        let explorer = fixture_url(&from_env(chronik_name)?)?;
+        let checkpoint = match profile.checkpoint {
+            Some(value) => value.to_owned(),
+            None => from_env("LOTUS_REGTEST_BLOCK_ONE")?,
+        };
+        let signing_chain = hash32(profile.chain_id)?;
         hash32(&checkpoint)?;
-        if confirmations < 1 || checkpoint == RPC_GENESIS {
+        if confirmations < 1 || checkpoint == profile.rpc_genesis {
             return Err(ChainError);
         }
         // Neither RPC credentials nor indexed observations may cross a redirect boundary.
@@ -266,14 +309,16 @@ impl NativeChain {
         let rpc = RpcClient::with_client(
             rpc_url.as_str(),
             RpcAuth::UserPass {
-                username: from_env("LOTUS_REGTEST_RPC_USER")?,
-                password: from_env("LOTUS_REGTEST_RPC_PASSWORD")?,
+                username: from_env(user_name)?,
+                password: from_env(pass_name)?,
             },
             http.clone(),
         );
         let node = Self {
             pool,
             keys,
+            profile,
+            signing_chain,
             http,
             rpc,
             explorer,
@@ -291,12 +336,35 @@ impl NativeChain {
     }
 
     fn reserve_secret(&self) -> Result<SecretKey, ChainError> {
-        self.secret(b"current-lotus-regtest/refund-reserve")
+        self.secret(if self.profile.address_network == Network::Testnet {
+            b"current-lotus-testnet/refund-reserve"
+        } else {
+            b"current-lotus-regtest/refund-reserve"
+        })
     }
 
     pub fn reserve_address(&self) -> Result<String, ChainError> {
         let secret = self.reserve_secret()?;
-        Ok(Address::from_xonly_pubkey(Network::Regtest, &secret.xonly_public_key().0).encode())
+        Ok(
+            Address::from_xonly_pubkey(self.profile.address_network, &secret.xonly_public_key().0)
+                .encode(),
+        )
+    }
+
+    fn order_secret(&self, order: Uuid) -> Result<SecretKey, ChainError> {
+        if self.profile.address_network == Network::Testnet {
+            return self
+                .secret(&[b"current-lotus-testnet/order/".as_slice(), order.as_bytes()].concat());
+        }
+        self.secret(order.as_bytes())
+    }
+
+    fn wire_or_rpc_hash(&self, value: &str) -> Result<String, ChainError> {
+        if self.profile.address_network == Network::Testnet {
+            hash32(value)?;
+            return Ok(value.to_owned());
+        }
+        reverse_hash(value)
     }
 
     async fn rpc<T: DeserializeOwned>(&self, method: &str, params: Value) -> Result<T, ChainError> {
@@ -329,12 +397,19 @@ impl NativeChain {
             self.rpc::<String>("getblockhash", json!([0])),
             self.rpc::<String>("getblockhash", json!([1])),
         )?;
-        if network.networkactive
-            || network.connections != 0
-            || genesis != RPC_GENESIS
+        let testnet = self.profile.address_network == Network::Testnet;
+        if network.networkactive != testnet
+            || (network.connections > 0) != testnet
+            || genesis != self.profile.rpc_genesis
             || checkpoint != self.checkpoint
         {
             return Err(ChainError);
+        }
+        if testnet {
+            let status: ChainStatus = self.rpc("getblockchaininfo", json!([])).await?;
+            if status.chain != "test" || status.initialblockdownload {
+                return Err(ChainError);
+            }
         }
         let anchor: Envelope<CheckpointBlock> = self
             .route("blocks/by-height/1", None, None)
@@ -344,11 +419,11 @@ impl NativeChain {
             .json()
             .await
             .map_err(|_| ChainError)?;
-        anchor.validate()?;
+        anchor.validate(self.profile)?;
         if anchor.snapshot.height()? < 1
             || anchor.data.height != "1"
             || anchor.data.status != "confirmed"
-            || reverse_hash(&anchor.data.block_id)? != self.checkpoint
+            || self.wire_or_rpc_hash(&anchor.data.block_id)? != self.checkpoint
         {
             return Err(ChainError);
         }
@@ -357,7 +432,7 @@ impl NativeChain {
 
     async fn check_tip(&self, anchor: &Envelope<CheckpointBlock>) -> Result<(), ChainError> {
         let rpc_tip: String = self.rpc("getbestblockhash", json!([])).await?;
-        if reverse_hash(&anchor.snapshot.tip)? != rpc_tip {
+        if self.wire_or_rpc_hash(&anchor.snapshot.tip)? != rpc_tip {
             return Err(ChainError);
         }
         Ok(())
@@ -393,7 +468,7 @@ impl NativeChain {
                 .json()
                 .await
                 .map_err(|_| ChainError)?;
-            page.match_snapshot(anchor)?;
+            page.match_snapshot(anchor, self.profile)?;
             for BranchItem { record } in page.data.items {
                 if record.flags != "0"
                     || record.token_id != ZERO_TOKEN
@@ -443,17 +518,14 @@ impl NativeChain {
         Err(ChainError)
     }
 
-    async fn provisional(
-        &self,
-        root: &Hash32,
-        mempool: &Mempool,
-    ) -> Result<Vec<PaymentOutput>, ChainError> {
+    async fn provisional(&self, root: &Hash32) -> Result<Vec<PaymentOutput>, ChainError> {
+        let mempool: Mempool = self.rpc("getrawmempool", json!([false, true])).await?;
         if mempool.txids.len() > MAX_MEMPOOL_TRANSACTIONS {
             return Err(ChainError);
         }
         let mut payments = Vec::new();
         for rpc_txid in &mempool.txids {
-            let txid = reverse_hash(rpc_txid)?;
+            let txid = self.wire_or_rpc_hash(rpc_txid)?;
             let hex: String = self
                 .rpc("getrawtransaction", json!([rpc_txid, false]))
                 .await?;
@@ -463,7 +535,7 @@ impl NativeChain {
             }
             let data = hex::decode(hex).map_err(|_| ChainError)?;
             let payment = Transaction::decode(&data).map_err(|_| ChainError)?;
-            if hex::encode(payment.txid(&CHAIN_ID).map_err(|_| ChainError)?) != txid {
+            if hex::encode(payment.txid(&self.signing_chain).map_err(|_| ChainError)?) != txid {
                 return Err(ChainError);
             }
             for (vout, output) in payment.outputs.iter().enumerate() {
@@ -481,6 +553,10 @@ impl NativeChain {
                     payments.push(payment);
                 }
             }
+        }
+        let end: Mempool = self.rpc("getrawmempool", json!([false, true])).await?;
+        if mempool != end {
+            return Err(ChainError);
         }
         Ok(payments)
     }
@@ -523,7 +599,7 @@ impl NativeChain {
             .json()
             .await
             .map_err(|_| ChainError)?;
-        result.match_snapshot(anchor)?;
+        result.match_snapshot(anchor, self.profile)?;
         let block_height = height(&result.data.location.height)?;
         let tip = anchor.snapshot.height()?;
         hash32(&result.data.location.block_id)?;
@@ -661,6 +737,7 @@ fn sign_refund(
     reserve: RefundSpend<'_>,
     recipient: &Address,
     atoms: u64,
+    chain_id: &Hash32,
 ) -> Result<PreparedRefund, ChainError> {
     let authorized = payments.iter().try_fold(0_u64, |amount, spend| {
         amount.checked_add(spend.amount).ok_or(ChainError)
@@ -698,7 +775,7 @@ fn sign_refund(
     for (index, spend) in spends.iter().enumerate() {
         let message = transaction
             .signature_message(
-                &CHAIN_ID,
+                chain_id,
                 SigMode::Full,
                 index,
                 0,
@@ -713,26 +790,40 @@ fn sign_refund(
         witnesses[0].args[0] = signature.to_vec();
     }
     Ok(PreparedRefund {
-        txid: hex::encode(transaction.txid(&CHAIN_ID).map_err(|_| ChainError)?),
+        txid: hex::encode(transaction.txid(chain_id).map_err(|_| ChainError)?),
         payload: transaction.encode().map_err(|_| ChainError)?,
     })
 }
 
 #[async_trait]
 impl Chain for NativeChain {
-    fn address(&self, order: Uuid) -> Result<String, ChainError> {
-        let secret = self.secret(order.as_bytes())?;
-        Ok(Address::from_xonly_pubkey(Network::Regtest, &secret.xonly_public_key().0).encode())
+    fn profile(&self) -> &'static NetworkProfile {
+        self.profile
     }
 
-    async fn outputs(&self, address: &str) -> Result<Vec<PaymentOutput>, ChainError> {
-        let root = regtest_address(address)?.branch_root();
+    fn address(&self, order: Uuid) -> Result<String, ChainError> {
+        let secret = self.order_secret(order)?;
+        Ok(
+            Address::from_xonly_pubkey(self.profile.address_network, &secret.xonly_public_key().0)
+                .encode(),
+        )
+    }
+
+    async fn outputs(&self, address: &str) -> Result<PaymentSnapshot, ChainError> {
+        let root = chain_address(address, self.profile.address_network)?.branch_root();
         let anchor = self.anchor().await?;
-        let mempool: Mempool = self.rpc("getrawmempool", json!([false, true])).await?;
-        let (indexed, provisional) = tokio::try_join!(
-            self.indexed_coins(&root, false, &anchor),
-            self.provisional(&root, &mempool),
-        )?;
+        let scan_mempool = async {
+            if self.profile.address_network == Network::Testnet {
+                let timeout = std::time::Duration::from_secs(3);
+                return Ok(tokio::time::timeout(timeout, self.provisional(&root))
+                    .await
+                    .ok()
+                    .and_then(Result::ok));
+            }
+            self.provisional(&root).await.map(Some)
+        };
+        let (indexed, provisional) =
+            tokio::try_join!(self.indexed_coins(&root, false, &anchor), scan_mempool)?;
         let mut outputs: Vec<PaymentOutput> = indexed
             .into_iter()
             .filter(|coin| !coin.coinbase || coin.payment.confirmations > COINBASE_MATURITY)
@@ -742,17 +833,18 @@ impl Chain for NativeChain {
             .iter()
             .map(|payment| (payment.txid.clone(), payment.vout))
             .collect();
+        let mempool_complete = provisional.is_some();
         outputs.extend(
             provisional
+                .unwrap_or_default()
                 .into_iter()
                 .filter(|payment| !keys.contains(&(payment.txid.clone(), payment.vout))),
         );
         self.check_tip(&anchor).await?;
-        let end: Mempool = self.rpc("getrawmempool", json!([false, true])).await?;
-        if mempool != end {
-            return Err(ChainError);
-        }
-        Ok(outputs)
+        Ok(PaymentSnapshot {
+            outputs,
+            mempool_complete,
+        })
     }
 
     async fn prepare_refund(
@@ -764,8 +856,8 @@ impl Chain for NativeChain {
         atoms: i64,
         inputs: &[RefundInput],
     ) -> Result<PreparedRefund, ChainError> {
-        let order_address = regtest_address(from)?;
-        let recipient = regtest_address(to)?;
+        let order_address = chain_address(from, self.profile.address_network)?;
+        let recipient = chain_address(to, self.profile.address_network)?;
         if from != self.address(order)?
             || !(1..=MAX_ATOMS).contains(&atoms)
             || inputs.is_empty()
@@ -778,7 +870,7 @@ impl Chain for NativeChain {
         let order_coins = self
             .indexed_coins(&order_address.branch_root(), true, &anchor)
             .await?;
-        let order_key = self.secret(order.as_bytes())?;
+        let order_key = self.order_secret(order)?;
         let mut referenced = HashSet::new();
         let mut payments = Vec::with_capacity(inputs.len());
         let mut authorized = 0_i64;
@@ -816,7 +908,8 @@ impl Chain for NativeChain {
             };
         let reserve_coins = self
             .indexed_coins(
-                &regtest_address(&self.reserve_address()?)?.branch_root(),
+                &chain_address(&self.reserve_address()?, self.profile.address_network)?
+                    .branch_root(),
                 true,
                 &anchor,
             )
@@ -826,7 +919,13 @@ impl Chain for NativeChain {
         let reserve_key = self.reserve_secret()?;
         let reserve =
             RefundSpend::new(&reserved.txid, reserved.vout, reserved.atoms, &reserve_key)?;
-        sign_refund(payments, reserve, &recipient, atoms as u64)
+        sign_refund(
+            payments,
+            reserve,
+            &recipient,
+            atoms as u64,
+            &self.signing_chain,
+        )
     }
 
     async fn broadcast_refund(
@@ -834,7 +933,12 @@ impl Chain for NativeChain {
         refund: &PreparedRefund,
     ) -> Result<BroadcastStatus, ChainError> {
         let transaction = Transaction::decode(&refund.payload).map_err(|_| ChainError)?;
-        if hex::encode(transaction.txid(&CHAIN_ID).map_err(|_| ChainError)?) != refund.txid {
+        if hex::encode(
+            transaction
+                .txid(&self.signing_chain)
+                .map_err(|_| ChainError)?,
+        ) != refund.txid
+        {
             return Err(ChainError);
         }
         let anchor = self.anchor().await?;
@@ -847,7 +951,7 @@ impl Chain for NativeChain {
                 BroadcastStatus::Pending
             });
         }
-        let rpc_txid = reverse_hash(&refund.txid)?;
+        let rpc_txid = self.wire_or_rpc_hash(&refund.txid)?;
         match self
             .rpc
             .call::<Value>("getmempoolentry", json!([&rpc_txid]))
@@ -870,6 +974,8 @@ impl Chain for NativeChain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chain::{REGTEST, TESTNET};
+    const CHAIN_ID: Hash32 = [0; 32];
     use crate::{
         chain::mock::MockChain,
         model::{Category, Target},
@@ -912,6 +1018,8 @@ mod tests {
         let chain = NativeChain {
             pool: pool.clone(),
             keys,
+            profile: &REGTEST,
+            signing_chain: CHAIN_ID,
             rpc: RpcClient::with_client(endpoint, RpcAuth::None, http.clone()),
             explorer: Url::parse(endpoint).unwrap(),
             http,
@@ -991,7 +1099,10 @@ mod tests {
         ] {
             assert!(fixture_url(url).is_err(), "{url}");
         }
-        assert_eq!(reverse_hash(RPC_GENESIS).unwrap(), INDEX_GENESIS);
+        assert_eq!(
+            reverse_hash(REGTEST.rpc_genesis).unwrap(),
+            REGTEST.index_genesis
+        );
     }
 
     #[test]
@@ -1004,8 +1115,8 @@ mod tests {
         );
         let order = || RefundSpend::new(&"22".repeat(32), 1, 1_500_001, &order_key).unwrap();
         let reserve = || RefundSpend::new(&"33".repeat(32), 2, 2_000, &reserve_key).unwrap();
-        let signed = sign_refund(vec![order()], reserve(), &payer, 1_200_001).unwrap();
-        let retry = sign_refund(vec![order()], reserve(), &payer, 1_200_001).unwrap();
+        let signed = sign_refund(vec![order()], reserve(), &payer, 1_200_001, &CHAIN_ID).unwrap();
+        let retry = sign_refund(vec![order()], reserve(), &payer, 1_200_001, &CHAIN_ID).unwrap();
         assert_eq!(retry.txid, signed.txid);
         assert_eq!(retry.payload, signed.payload);
         let tx = Transaction::decode(&signed.payload).unwrap();
@@ -1043,7 +1154,7 @@ mod tests {
                 .unwrap();
         }
         let full = Transaction::decode(
-            &sign_refund(vec![order()], reserve(), &payer, 1_500_001)
+            &sign_refund(vec![order()], reserve(), &payer, 1_500_001, &CHAIN_ID)
                 .unwrap()
                 .payload,
         )
@@ -1055,6 +1166,11 @@ mod tests {
 
     #[tokio::test]
     async fn native_observation_counts_wire_ids_and_fails_closed_on_tip_disagreement() {
+        assert_native_observation(&REGTEST).await;
+        assert_native_observation(&TESTNET).await;
+    }
+
+    async fn assert_native_observation(profile: &'static NetworkProfile) {
         use axum::{
             Json, Router,
             routing::{get, post},
@@ -1065,11 +1181,25 @@ mod tests {
             atomic::{AtomicBool, Ordering},
         };
 
+        let testnet = profile.address_network == Network::Testnet;
+        let chain_id = hash32(profile.chain_id).unwrap();
+        let rpc_hash = |value: &str| {
+            if testnet {
+                value.to_owned()
+            } else {
+                reverse_hash(value).unwrap()
+            }
+        };
         let keys = Keys::new(&[4; 32]);
         let order = Uuid::from_u128(42);
-        let order_key = SecretKey::from_bytes(keys.address_key(order.as_bytes())).unwrap();
+        let key_scope = if testnet {
+            [b"current-lotus-testnet/order/".as_slice(), order.as_bytes()].concat()
+        } else {
+            order.as_bytes().to_vec()
+        };
+        let order_key = SecretKey::from_bytes(keys.address_key(&key_scope)).unwrap();
         let recipient =
-            Address::from_xonly_pubkey(Network::Regtest, &order_key.xonly_public_key().0);
+            Address::from_xonly_pubkey(profile.address_network, &order_key.xonly_public_key().0);
         let root = hex::encode(recipient.branch_root());
         let payment_key = SecretKey::from_bytes([7; 32]).unwrap();
         let fee_key = SecretKey::from_bytes([8; 32]).unwrap();
@@ -1078,26 +1208,30 @@ mod tests {
             RefundSpend::new(&"44".repeat(32), 0, 2_000, &fee_key).unwrap(),
             &recipient,
             700_001,
+            &chain_id,
         )
         .unwrap();
-        let provisional_rpc = reverse_hash(&provisional_payment.txid).unwrap();
+        let provisional_rpc = rpc_hash(&provisional_payment.txid);
         let provisional_wire = hex::encode(&provisional_payment.payload);
-        let checkpoint_native = "1256".repeat(16);
-        let checkpoint_rpc = reverse_hash(&checkpoint_native).unwrap();
+        let checkpoint_native = profile
+            .checkpoint
+            .map(str::to_owned)
+            .unwrap_or_else(|| "1256".repeat(16));
+        let checkpoint_rpc = rpc_hash(&checkpoint_native);
         let index_tip = "4bed".repeat(16);
-        let rpc_tip = reverse_hash(&index_tip).unwrap();
+        let rpc_tip = rpc_hash(&index_tip);
 
-        fn envelope(tip: &str, data: Value) -> Value {
+        let envelope = |tip: &str, data: Value| {
             json!({
                 "api_version": "1", "snapshot_token": "pinned-fixture",
-                "snapshot": {"chain_id": ZERO_TOKEN, "genesis": INDEX_GENESIS,
-                    "profile_id": INDEX_PROFILE, "service_epoch": "fixture", "generation": "2",
+                "snapshot": {"chain_id": profile.chain_id, "genesis": profile.index_genesis,
+                    "profile_id": profile.index_profile, "service_epoch": "fixture", "generation": "2",
                     "tip": tip, "height": "2"},
                 "coverage": {"complete": true, "scope": "canonical_confirmed",
                     "from_height": "0", "through_height": "2"},
                 "data": data,
             })
-        }
+        };
 
         let checkpoint = envelope(
             &index_tip,
@@ -1117,6 +1251,8 @@ mod tests {
         );
         let wrong_tip = Arc::new(AtomicBool::new(false));
         let wrong_tip_for_rpc = Arc::clone(&wrong_tip);
+        let crowded = Arc::new(AtomicBool::new(false));
+        let crowded_for_rpc = Arc::clone(&crowded);
         let rpc_checkpoint = checkpoint_rpc.clone();
         let app = Router::new()
             .route(
@@ -1127,15 +1263,27 @@ mod tests {
                     let rpc_checkpoint = rpc_checkpoint.clone();
                     let rpc_tip = rpc_tip.clone();
                     let wrong_tip = Arc::clone(&wrong_tip_for_rpc);
+                    let crowded = Arc::clone(&crowded_for_rpc);
                     async move {
                         let result = match body["method"].as_str().unwrap() {
-                            "getnetworkinfo" => json!({"networkactive":false,"connections":0}),
-                            "getblockhash" if body["params"][0] == 0 => json!(RPC_GENESIS),
+                            "getnetworkinfo" => {
+                                json!({"networkactive":testnet,"connections":u32::from(testnet)})
+                            }
+                            "getblockchaininfo" => {
+                                json!({"chain":"test","initialblockdownload":false})
+                            }
+                            "getblockhash" if body["params"][0] == 0 => json!(profile.rpc_genesis),
                             "getblockhash" => json!(rpc_checkpoint),
                             "getbestblockhash" if wrong_tip.load(Ordering::SeqCst) => {
                                 json!("99".repeat(32))
                             }
                             "getbestblockhash" => json!(rpc_tip),
+                            "getrawmempool" if crowded.load(Ordering::SeqCst) => {
+                                let txids: Vec<_> = (0..=MAX_MEMPOOL_TRANSACTIONS)
+                                    .map(|n| format!("{n:064x}"))
+                                    .collect();
+                                json!({"txids":txids,"mempool_sequence":8})
+                            }
                             "getrawmempool" => {
                                 json!({"txids":[provisional_rpc],"mempool_sequence":7})
                             }
@@ -1173,21 +1321,37 @@ mod tests {
                 .connect_lazy("postgres://unused@127.0.0.1/unused")
                 .unwrap(),
             keys,
+            profile,
+            signing_chain: chain_id,
             rpc: RpcClient::with_client(&endpoint, RpcAuth::None, http.clone()),
             explorer: Url::parse(&endpoint).unwrap(),
             http,
             checkpoint: checkpoint_rpc,
             confirmations: 1,
         };
-        let outputs = chain.outputs(&recipient.encode()).await.unwrap();
+        let address = chain.address(order).unwrap();
+        assert_eq!(address, recipient.encode());
+        let snapshot = chain.outputs(&address).await.unwrap();
+        assert!(snapshot.mempool_complete);
+        let outputs = snapshot.outputs;
         assert_eq!(outputs.len(), 2);
         assert_eq!(outputs[0].confirmations, 2);
         assert_eq!(outputs[0].atoms, 1_300_000);
         assert_eq!(outputs[1].txid, provisional_payment.txid);
         assert_eq!(outputs[1].confirmations, 0);
         assert_eq!(outputs[1].atoms, 700_001);
+        crowded.store(true, Ordering::SeqCst);
+        let crowded_snapshot = chain.outputs(&address).await;
+        if testnet {
+            let snapshot = crowded_snapshot.unwrap();
+            assert!(!snapshot.mempool_complete);
+            assert_eq!(snapshot.outputs.len(), 1);
+            assert_eq!(snapshot.outputs[0].confirmations, 2);
+        } else {
+            assert!(crowded_snapshot.is_err());
+        }
         wrong_tip.store(true, Ordering::SeqCst);
-        assert!(chain.outputs(&recipient.encode()).await.is_err());
+        assert!(chain.outputs(&address).await.is_err());
         server.abort();
     }
 }

@@ -69,6 +69,7 @@ const payableAmount = computed(() => paying.value
   ? remainingForWallet(receipt.value.remaining, config.value.minimum_payment) : '');
 const links = computed(() => paying.value ? paymentLinks(
   config.value.public_origin, config.value.vase_url, returnPath.value, receipt.value.payment_address, payableAmount.value,
+  { hrp: config.value.address_hrp, intent: config.value.vase_web_intents },
 ) : null);
 const expiry = computed(() => receipt.value && new Intl.DateTimeFormat(undefined, { timeStyle: 'short' })
   .format(new Date(receipt.value.expires_at)));
@@ -424,7 +425,7 @@ onUnmounted(() => {
               <input id="refund" v-model="refund" autocomplete="off" autocapitalize="none" spellcheck="false"
                 required :disabled="busy" maxlength="80" placeholder="Paste your Vase receive address" dir="ltr"
                 aria-describedby="refund-help">
-              <p id="refund-help">In Vase, open Receive and copy your current Lotus address. We’ll use it if a refund is needed.</p>
+              <p id="refund-help">In Vase, open Receive and copy your address beginning with <bdi>{{ config?.address_hrp || 'rxpi' }}1</bdi>. We’ll use it if a refund is needed.</p>
             </div>
             <button class="button primary checkout-action" type="submit" :disabled="!offer"
               :aria-disabled="busy" :data-pending="pending === 'quote'">
@@ -462,8 +463,10 @@ onUnmounted(() => {
           <p class="copy-status" role="status" aria-live="polite">{{ copyStatus }}</p>
           <div v-if="links" ref="paymentPanel" class="payment">
             <p class="due">Pay <bdi>{{ payableAmount }} XPI</bdi> by {{ expiry }}.</p>
-            <a class="button primary" :href="links.web" rel="noreferrer">Pay in Web Vase <span aria-hidden="true">↗</span></a>
-            <a class="button secondary" :href="links.native">Open Vase App <span aria-hidden="true">↗</span></a>
+            <a class="button primary" :href="links.web" :target="config.vase_web_intents === false ? '_blank' : undefined"
+              rel="noreferrer">{{ config.vase_web_intents === false ? 'Open Web Vase' : 'Pay in Web Vase' }} <span aria-hidden="true">↗</span></a>
+            <p v-if="config.vase_web_intents === false" class="helper">Copy the address and exact amount below, then enter them in Web Vase’s Send screen.</p>
+            <a v-if="config.address_hrp !== 'txpi'" class="button secondary" :href="links.native">Open Vase App <span aria-hidden="true">↗</span></a>
             <button type="button" class="button secondary" @click="copy(links.native, 'Payment URI copied.')">Copy Payment URI</button>
             <div class="copy-row">
               <button type="button" class="text-button" @click="copy(receipt.payment_address, 'Address copied.')">Copy Address</button>

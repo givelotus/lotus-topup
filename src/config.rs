@@ -7,6 +7,7 @@ pub const EXPLORER_PRICE: &str = "https://explorer.givelotus.org/v1/explorer/pri
 pub enum ChainMode {
     Mock,
     Regtest,
+    Testnet,
 }
 
 pub struct Config {
@@ -14,6 +15,7 @@ pub struct Config {
     pub brand: String,
     pub public_origin: Url,
     pub vase_origin: Url,
+    pub vase_web_intents: bool,
     pub price_url: Url,
     pub usd_override: Option<String>,
     pub markup: [i32; 4],
@@ -75,7 +77,8 @@ impl Config {
         let chain_mode = match option("CHAIN_MODE", "mock")?.as_str() {
             "mock" => ChainMode::Mock,
             "regtest" => ChainMode::Regtest,
-            _ => return Err("Only mock and admitted current Lotus regtest are available.".into()),
+            "testnet" => ChainMode::Testnet,
+            _ => return Err("Use mock, regtest, or testnet for CHAIN_MODE.".into()),
         };
         let provider = option("TOPUP_PROVIDER", "mock")?;
         if provider != "mock" {
@@ -117,6 +120,20 @@ impl Config {
         if let Some(value) = &usd_override {
             crate::oracle::positive_decimal(value).map_err(|_| "Invalid XPI_USD_OVERRIDE.")?;
         }
+        let default_vase = if chain_mode == ChainMode::Testnet {
+            "https://wallet.lotus.net"
+        } else {
+            "http://127.0.0.1:4181"
+        };
+        let vase_origin = web_url(&option("VASE_WEB_URL", default_vase)?, true)?;
+        let default_intents = if vase_origin.host_str() == Some("wallet.lotus.net") {
+            "false"
+        } else {
+            "true"
+        };
+        let vase_web_intents = option("VASE_WEB_INTENTS", default_intents)?
+            .parse::<bool>()
+            .map_err(|_| "VASE_WEB_INTENTS must be true or false.")?;
         Ok(Self {
             database: required("DATABASE_URL")?,
             brand,
@@ -124,7 +141,8 @@ impl Config {
                 &option("PUBLIC_ROOT_DOMAIN", "http://localhost:4173")?,
                 true,
             )?,
-            vase_origin: web_url(&option("VASE_WEB_URL", "http://127.0.0.1:4181")?, true)?,
+            vase_origin,
+            vase_web_intents,
             price_url: web_url(&option("PRICE_ORACLE_URL", EXPLORER_PRICE)?, false)?,
             usd_override,
             markup: markups,

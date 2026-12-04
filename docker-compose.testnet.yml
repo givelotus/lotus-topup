@@ -1,0 +1,13 @@
+services:
+  app:
+    environment:
+      CHAIN_MODE: testnet
+      MOCK_CHAIN_KEY: ""
+      VASE_WEB_URL: ${VASE_WEB_URL:-https://wallet.lotus.net}
+      VASE_WEB_INTENTS: ${VASE_WEB_INTENTS:-false}
+      LOTUS_TESTNET_RPC_URL: ${LOTUS_TESTNET_RPC_URL:?Set the private testnet RPC origin}
+      LOTUS_TESTNET_CHRONIK_URL: ${LOTUS_TESTNET_CHRONIK_URL:?Set the matching private testnet Chronik origin}
+      LOTUS_TESTNET_RPC_USER: ${LOTUS_TESTNET_RPC_USER:?Set the testnet RPC user}
+      LOTUS_TESTNET_RPC_PASSWORD: ${LOTUS_TESTNET_RPC_PASSWORD:?Set the testnet RPC password}
+    extra_hosts:
+      - host.docker.internal:host-gateway

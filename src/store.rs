@@ -1,7 +1,7 @@
 use crate::{
     chain::{BroadcastStatus, Chain, ChainError, PreparedRefund, RefundInput, RefundLease},
     crypto::{CryptoError, Keys, hash},
-    model::{Offer, REGTEST_PROFILE, Receipt, Target, xpi},
+    model::{Offer, Receipt, Target, xpi},
     oracle::{OracleError, Price, PriceOracle, quote_atoms},
     providers::{Outcome, ProviderError, Providers},
 };
@@ -159,7 +159,7 @@ impl Store {
               refund_address,chain_profile,created_at,expires_at,settle_by)
              SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,now,
               now + interval '5 minutes',now + interval '35 minutes' FROM boundary
-             ON CONFLICT (idempotency_hash) DO NOTHING",
+             ON CONFLICT DO NOTHING",
         )
         .bind(order_id)
         .bind(creation_key.as_slice())
@@ -174,12 +174,12 @@ impl Store {
         .bind(amount)
         .bind(address)
         .bind(refund)
-        .bind(REGTEST_PROFILE)
+        .bind(self.chain.profile().id)
         .execute(&self.pool)
         .await?;
         let order = lookup_order(&self.pool, &creation_key)
             .await?
-            .ok_or(StoreError::MissingReceipt)?;
+            .ok_or(StoreError::Conflict)?;
         self.validate_replay(&order, &target, offer_id, refund)?;
         self.checkout(order, receipt_token, return_token).await
     }
@@ -329,17 +329,22 @@ impl Store {
         tx: &mut Transaction<'_, Postgres>,
         order: &mut Order,
     ) -> Result<(), StoreError> {
-        let outputs = self.chain.outputs(&order.payment_address).await?;
+        let snapshot = self.chain.outputs(&order.payment_address).await?;
+        let outputs = snapshot.outputs;
         if outputs.iter().any(|output| !output.valid()) {
             return Err(ChainError.into());
         }
         let now = sqlx::query_scalar::<_, DateTime<Utc>>("SELECT clock_timestamp()")
             .fetch_one(&mut **tx)
             .await?;
-        sqlx::query("UPDATE chain_outputs SET canonical=false, confirmations=0 WHERE order_id=$1")
-            .bind(order.id)
-            .execute(&mut **tx)
-            .await?;
+        sqlx::query(
+            "UPDATE chain_outputs SET canonical=false, confirmations=0
+                     WHERE order_id=$1 AND ($2 OR confirmations > 0)",
+        )
+        .bind(order.id)
+        .bind(snapshot.mempool_complete)
+        .execute(&mut **tx)
+        .await?;
         for output in outputs.iter().filter(|output| output.canonical) {
             let inserted = sqlx::query(
                 "INSERT INTO chain_outputs
@@ -348,7 +353,7 @@ impl Store {
                  ON CONFLICT (chain_profile,txid,vout) DO UPDATE SET
                   canonical=EXCLUDED.canonical,confirmations=EXCLUDED.confirmations
                  WHERE chain_outputs.order_id=EXCLUDED.order_id AND chain_outputs.atoms=EXCLUDED.atoms",
-            ).bind(REGTEST_PROFILE).bind(&output.txid).bind(output.vout).bind(order.id)
+            ).bind(self.chain.profile().id).bind(&output.txid).bind(output.vout).bind(order.id)
                 .bind(output.atoms).bind(now).bind(output.confirmations).execute(&mut **tx).await?;
             if inserted.rows_affected() != 1 {
                 return Err(ChainError.into());
@@ -414,7 +419,9 @@ impl Store {
                 .execute(&mut **tx)
                 .await?;
             } else if now >= order.settle_by
-                || (now >= order.expires_at && timely_seen < order.price_atoms)
+                || (snapshot.mempool_complete
+                    && now >= order.expires_at
+                    && timely_seen < order.price_atoms)
             {
                 order.disposition = "refund".into();
                 order.state = "expired".into();
@@ -460,7 +467,7 @@ impl Store {
         refund: i64,
     ) -> Result<(), StoreError> {
         sqlx::query("UPDATE chain_outputs SET principal_atoms=$1,refund_atoms=$2 WHERE chain_profile=$3 AND txid=$4 AND vout=$5")
-            .bind(principal).bind(refund).bind(REGTEST_PROFILE).bind(&coin.txid).bind(coin.vout)
+            .bind(principal).bind(refund).bind(self.chain.profile().id).bind(&coin.txid).bind(coin.vout)
             .execute(&mut **tx).await?;
         Ok(())
     }
@@ -511,7 +518,7 @@ impl Store {
                 self.allocate(tx, coin, coin.atoms - refund, *refund)
                     .await?;
                 sqlx::query("INSERT INTO refund_inputs (chain_profile,txid,vout,job_id,principal_atoms,refund_atoms) VALUES ($1,$2,$3,$4,$5,$6)")
-                    .bind(REGTEST_PROFILE).bind(&coin.txid).bind(coin.vout).bind(id)
+                    .bind(self.chain.profile().id).bind(&coin.txid).bind(coin.vout).bind(id)
                     .bind(coin.atoms - refund).bind(refund).execute(&mut **tx).await?;
             }
         }
@@ -822,7 +829,7 @@ impl Store {
             .bind(job.order_id)
             .fetch_one(&self.pool)
             .await?;
-        let live = self.chain.outputs(&order.payment_address).await?;
+        let live = self.chain.outputs(&order.payment_address).await?.outputs;
         let rows = sqlx::query_as::<_, (String,i32,i64)>(
             "SELECT o.txid,o.vout,o.atoms FROM chain_outputs o JOIN refund_inputs r
              ON (r.chain_profile,r.txid,r.vout)=(o.chain_profile,o.txid,o.vout) WHERE r.job_id=$1 ORDER BY o.txid,o.vout",

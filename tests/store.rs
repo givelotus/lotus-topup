@@ -2,11 +2,11 @@ use async_trait::async_trait;
 use lotus_core::address::{Address, Network};
 use lotus_topup::{
     chain::{
-        BroadcastStatus, Chain, ChainError, PreparedRefund, RefundInput, RefundLease,
-        mock::MockChain,
+        BroadcastStatus, Chain, ChainError, PaymentSnapshot, PreparedRefund, RefundInput,
+        RefundLease, mock::MockChain,
     },
     crypto::Keys,
-    model::{Category, Delivery, Offer, PaymentOutput, Target},
+    model::{Category, Delivery, Offer, Target},
     oracle::FixedOracle,
     providers::{
         EsimProvider, Outcome, ProviderError, Providers, TopUpProvider,
@@ -446,6 +446,7 @@ async fn provider_claiming_failure_after_issuing_a_gift_never_triggers_a_refund(
 
 struct ControlledRefunds {
     chain: MockChain,
+    mempool_unavailable: AtomicBool,
     prepare_blocked: AtomicBool,
     refund_orphaned: AtomicBool,
     attempts: std::sync::Mutex<Vec<PreparedRefund>>,
@@ -457,8 +458,13 @@ impl Chain for ControlledRefunds {
         self.chain.address(order)
     }
 
-    async fn outputs(&self, address: &str) -> Result<Vec<PaymentOutput>, ChainError> {
-        self.chain.outputs(address).await
+    async fn outputs(&self, address: &str) -> Result<PaymentSnapshot, ChainError> {
+        let mut snapshot = self.chain.outputs(address).await?;
+        if self.mempool_unavailable.load(Ordering::SeqCst) {
+            snapshot.mempool_complete = false;
+            snapshot.outputs.retain(|coin| coin.confirmations > 0);
+        }
+        Ok(snapshot)
     }
 
     async fn prepare_refund(
@@ -494,6 +500,7 @@ fn controlled_refunds(pool: PgPool, prepare_blocked: bool) -> (Store, Arc<Contro
     let mut store = storefront(pool, None);
     let chain = Arc::new(ControlledRefunds {
         chain: MockChain::new(store.pool.clone(), store.keys.clone()),
+        mempool_unavailable: AtomicBool::new(false),
         prepare_blocked: AtomicBool::new(prepare_blocked),
         refund_orphaned: AtomicBool::new(false),
         attempts: std::sync::Mutex::new(Vec::new()),
@@ -508,6 +515,32 @@ async fn tick_refunds_now(store: &Store) {
         .await
         .unwrap();
     store.tick().await.unwrap();
+}
+
+#[sqlx::test]
+async fn incomplete_mempool_keeps_earlier_payment_eligible_after_quote_expiry(pool: PgPool) {
+    let (store, chain) = controlled_refunds(pool, false);
+    let checkout = quote(&store, airtime()).await;
+    output(&store, &checkout, 69, 4_000_000, 0, true).await;
+    store.tick().await.unwrap();
+
+    chain.mempool_unavailable.store(true, Ordering::SeqCst);
+    sqlx::query("UPDATE orders SET expires_at=clock_timestamp(), next_scan_at=clock_timestamp()")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    store.tick().await.unwrap();
+    assert_eq!(
+        status(&store, &checkout.receipt_path).await.status,
+        "confirming"
+    );
+
+    output(&store, &checkout, 69, 4_000_000, 2, true).await;
+    store.tick().await.unwrap();
+    assert_eq!(
+        status(&store, &checkout.receipt_path).await.status,
+        "delivered"
+    );
 }
 
 #[sqlx::test]

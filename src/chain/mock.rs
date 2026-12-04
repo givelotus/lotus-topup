@@ -1,4 +1,6 @@
-use super::{BroadcastStatus, Chain, ChainError, PreparedRefund, RefundInput, RefundLease};
+use super::{
+    BroadcastStatus, Chain, ChainError, PaymentSnapshot, PreparedRefund, RefundInput, RefundLease,
+};
 use crate::{
     crypto::{Keys, hash},
     model::PaymentOutput,
@@ -41,11 +43,11 @@ impl Chain for MockChain {
         )
     }
 
-    async fn outputs(&self, address: &str) -> Result<Vec<PaymentOutput>, ChainError> {
+    async fn outputs(&self, address: &str) -> Result<PaymentSnapshot, ChainError> {
         let rows = sqlx::query_as::<_, (String, i32, i64, i32, bool)>(
             "SELECT txid, vout, atoms, confirmations, canonical FROM mock_chain WHERE address=$1 ORDER BY txid, vout",
         ).bind(address).fetch_all(&self.pool).await.map_err(|_| ChainError)?;
-        Ok(rows
+        let outputs = rows
             .into_iter()
             .map(
                 |(txid, vout, atoms, confirmations, canonical)| PaymentOutput {
@@ -56,7 +58,11 @@ impl Chain for MockChain {
                     canonical,
                 },
             )
-            .collect())
+            .collect();
+        Ok(PaymentSnapshot {
+            outputs,
+            mempool_complete: true,
+        })
     }
 
     async fn prepare_refund(
