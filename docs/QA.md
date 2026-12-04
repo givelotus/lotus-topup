@@ -2,7 +2,7 @@
 
 ## Acceptance evidence
 
-The fixed-point architecture and copy are recorded in the [master plan](MASTER_PLAN.md), [IMPCD record](IMPCD.md), and [IMPRD record](IMPRD.md). This record distinguishes the unchanged baseline from candidate and merged results.
+The fixed-point architecture and copy are recorded in the [master plan](MASTER_PLAN.md), [IMPCD record](IMPCD.md), and [IMPRD record](IMPRD.md). Test results below identify the source revision and fixture used.
 
 | App | Baseline source | Baseline result |
 |---|---|---|
@@ -28,7 +28,18 @@ Existing default branches automatically trigger production delivery. Merge revie
 
 ## Candidate and merged results
 
-Candidate runs and the independent post-merge browser audit are pending.
+| App | Source and integration | Automated verification |
+|---|---|---|
+| Storefront | [Merged shop PR](https://github.com/givelotus/lotus-topup/pull/1) at `3a5302173bc5ca19de182c54a2b17ad46afd83f1` | The merged tree matched the reviewed candidate. It passed 17 Rust unit/wire tests, 16 Postgres tests, 3 frontend tests, and all 10 Playwright tests on a fresh Compose database. |
+| Flutter Vase | [Merged Flutter PR](https://github.com/givelotus/lotus/pull/117) at `2b8dafe9bad3c4230d881e63e07c43ed5861bd0d` on `topup/qa-integration` | All 142 Flutter tests and 257 Dart SDK tests passed after merge. The funded test checked two exact payments through peerless native RPC and Chronik. Android intent registration passed manifest checks. An iOS simulator displayed the OS handoff and app widget tests verified cold and warm prefilling. |
+| Web Vase | [Reviewed Web PR](https://github.com/givelotus/lotus/pull/116) at `cd5c8a48d3d1db6f36ebadfa5a6170b75d485def` | 55 unit tests, the practice build and Chromium/extension suite, funded live and intent suites, and the local wallet recovery scenario passed. The live and recovery runs used the verified alternate Frank revision `dbe36fcf0496a24024f34b448fad81bf512e08b6` with the exact pinned Nakamoto package tree. The ordinary clean live build and recovery command require unavailable commit `1633c3996e5b79a2c136cfbf99a67b12e3c1e9aa`. [Lotus #120](https://github.com/givelotus/lotus/issues/120) |
+| LearnGains | [Merged pilot PR](https://github.com/schancel/learngains/pull/68) at `e73dd0503022a5e293db819f01b145cc35d88dc5` on `topup/qa-integration` | The pilot passed 187 Rust tests, eight frontend tests, production build, and a Compose browser run at all four sizes. The persistent broker upgrade produced a single payout and settlement through a sidecar restart, preserving old subscriptions. The funded backend check independently verified the exact 1.000001 XPI output and the qualified node confirmed that transaction. |
+
+A funded integration run used the merged shop runtime and Web Vase candidate on a qualified peerless current-Lotus Compose node. It confirmed one exact 4 XPI payment for Zimbabwe data delivery and a second for deliberate mock carrier refusal. The second order refunded exactly 4 XPI to the chosen return address. The browser recorded one checkout broadcast per order, no console errors, and no unexpected HTTP errors.
+
+The final independent audit covered 1440×900, 768×900, 390×844, and 320×568. The merged shop passed 36 cases, including zero layout shift during the two asynchronously changing receipt scenarios. A real five-minute quote expired and removed its payment actions on the next poll. The reviewed Web Vase candidate passed 36 cases on a steady chain, including untrusted return origins, invalid amounts, and valid unfunded intents. Merged LearnGains passed offline reload and queued review, Shona UI, zero network audio, Dari/Pashto RTL, certificate privacy, and frozen aggregate thresholds. Holding guest authentication for 650 ms produced one learner at every width. One 390 px run also loaded Study with local storage blocked. The final audit recorded zero unexpected HTTP or console errors in these scenarios.
+
+The clean Web Vase dependency gate prevents a fully merged cross-app pass. The runtime evidence for that app belongs to the reviewed candidate and the verified alternate Frank lab source.
 
 ## Defects reproduced during candidate review
 
@@ -40,3 +51,8 @@ Candidate runs and the independent post-merge browser audit are pending.
 | P0 | Adverse provider response, eSIM delivery | Return a different provider order number with a valid activation code. The purchase must stay pending and the code must remain private. | [Shop #5](https://github.com/givelotus/lotus-topup/issues/5) |
 | P1 | Shared-device learner and payout upgrade | Start the new API and sidecar against a persistent broker with the previous filters. Verify a single current payment and settlement through restart, preserving the historical consumer positions. | LearnGains #69 |
 | P1 | Shared-device learner, Account screen | Unlock the first learner, sign in as the second, and save a PIN. The original slot must still unlock the first learner, and refreshing the same learner's session must keep its active slot. | LearnGains #70 |
+| P0 | Shared-device learner, Account privacy | Fill learner A's private verification fields, delay A's account response, and sign in as B. Verify that neither A's fields nor A's stale session data reappear. | LearnGains #71 |
+| P1 | Shared-device learner, guest creation | Delay the second learner's guest-auth response. Save PIN must become available only when the new learner's session is active. | LearnGains #72 |
+| P1 | Shared-device learner, first Study load | Delay initial guest authentication while the study queue and survey fetch initialize. Both must use the same newly created identity. | LearnGains #73 |
+| P1 | Same-phone payment, Web Vase | Confirm the exact payment once, verify return to the trusted receipt, and verify the local receipt remains reachable on Back. | [Lotus #118](https://github.com/givelotus/lotus/issues/118) |
+| P1 | Valid Web Vase intent on a busy index | Request native branch outputs concurrently at an unchanged tip. Bounded retries recover recognized read-only contention and leave the broadcast single-attempt. | [Lotus #119](https://github.com/givelotus/lotus/issues/119) |
