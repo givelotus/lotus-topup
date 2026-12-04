@@ -40,7 +40,8 @@ const config = ref(null);
 const receipt = ref(null);
 const activePath = ref(null);
 const returnPath = ref(null);
-const busy = ref(false);
+const pending = ref(null);
+const busy = computed(() => pending.value !== null);
 const error = ref('');
 const copyStatus = ref('');
 const offersHeading = ref(null);
@@ -116,7 +117,7 @@ function resetOffers() {
   offer.value = '';
   chosenCarrier.value = '';
   error.value = '';
-  busy.value = false;
+  pending.value = null;
   submitKey = null;
   lastInput = null;
 }
@@ -155,7 +156,7 @@ async function findOffers() {
     return;
   }
   const serial = ++lookupSerial;
-  busy.value = true;
+  pending.value = 'lookup';
   error.value = '';
   try {
     const list = await request('/api/offers', destination());
@@ -164,19 +165,22 @@ async function findOffers() {
     offers.value = list;
     chosenCarrier.value = carriers.value[0] || '';
     offer.value = '';
-    await nextTick();
-    offersHeading.value?.focus();
   } catch (problem) {
     if (lookupSerial === serial) error.value = problem.message;
+    return;
   } finally {
-    if (lookupSerial === serial) busy.value = false;
+    if (lookupSerial === serial) pending.value = null;
   }
+  await nextTick();
+  if (lookupSerial !== serial || !offersHeading.value) return;
+  offersHeading.value.focus({ preventScroll: true });
+  offersHeading.value.scrollIntoView({ block: 'nearest' });
 }
 
 async function quote() {
   if (busy.value || !offer.value) return;
   const serial = ++lookupSerial;
-  busy.value = true;
+  pending.value = 'quote';
   error.value = '';
   const input = { target: destination(), offer: offer.value, refund_address: refund.value.trim() };
   const currentInput = JSON.stringify(input);
@@ -202,7 +206,7 @@ async function quote() {
   } catch (problem) {
     if (lookupSerial === serial) error.value = problem.message;
   } finally {
-    if (lookupSerial === serial) busy.value = false;
+    if (lookupSerial === serial) pending.value = null;
   }
 }
 
@@ -388,10 +392,12 @@ onUnmounted(() => {
                 placeholder="Enter the prepaid meter number" dir="ltr" required :disabled="busy">
             </div>
           </template>
-          <button class="button primary" type="submit" :disabled="busy || !config">
-            {{ busy && !offers ? 'Checking…' : 'Find options' }} <span aria-hidden="true">→</span>
+          <button class="button primary checkout-action" type="submit" :disabled="!config"
+            :aria-disabled="busy" :data-pending="pending === 'lookup'">
+            Find options <span class="action-mark" aria-hidden="true"><span>→</span></span>
           </button>
         </form>
+        <p class="visually-hidden" role="status">{{ pending === 'lookup' ? 'Checking available options.' : pending === 'quote' ? 'Preparing your XPI quote.' : '' }}</p>
 
         <div v-if="error" class="message error" role="alert">{{ error }}</div>
 
@@ -420,8 +426,9 @@ onUnmounted(() => {
                 aria-describedby="refund-help">
               <p id="refund-help">In Vase, open Receive and copy your current Lotus address. We’ll use it if a refund is needed.</p>
             </div>
-            <button class="button primary" type="submit" :disabled="busy || !offer">
-              {{ busy ? 'Preparing payment…' : 'Get XPI quote' }} <span aria-hidden="true">→</span>
+            <button class="button primary checkout-action" type="submit" :disabled="!offer"
+              :aria-disabled="busy" :data-pending="pending === 'quote'">
+              Get XPI quote <span class="action-mark" aria-hidden="true"><span>→</span></span>
             </button>
           </form>
         </section>

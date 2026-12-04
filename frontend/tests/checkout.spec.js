@@ -205,19 +205,70 @@ test('the checkout stays stable on a slow 320 px lookup and compresses the initi
       }
     }).observe({ type: 'layout-shift', buffered: true });
   });
+  const lookupReady = Promise.withResolvers();
+  let lookupCount = 0;
   await page.route('**/api/offers', async (route) => {
-    const response = await route.fetch();
-    await new Promise((resolve) => setTimeout(resolve, 850));
-    await route.fulfill({ response });
+    lookupCount += 1;
+    await lookupReady.promise;
+    await route.continue();
   });
   await page.goto('/');
   const module = await page.locator('script[type="module"]').getAttribute('src');
   const shell = await request.get(module, { headers: { 'Accept-Encoding': 'gzip' } });
   expect(shell.headers()['content-encoding']).toBe('gzip');
   await page.getByLabel('Number receiving the top-up').fill('+263771234567');
-  await page.getByRole('button', { name: 'Find options' }).click();
-  await expect(page.getByRole('heading', { name: 'Choose a bundle' })).toBeVisible();
+  const submit = page.getByRole('button', { name: 'Find options' });
+  await submit.click();
+  try {
+    await expect(submit).toBeDisabled();
+    await expect(submit).toHaveCSS('opacity', '1');
+    await submit.evaluate((button) => button.form.requestSubmit());
+  } finally {
+    lookupReady.resolve();
+  }
+  const heading = page.getByRole('heading', { name: 'Choose a bundle' });
+  await expect(heading).toBeInViewport();
+  await expect(heading).toBeFocused();
+  expect(lookupCount).toBe(1);
   expect(await page.evaluate(() => window.checkoutShift)).toBeLessThanOrEqual(0.02);
+});
+
+test('Afghanistan gift card checkout keeps both button labels steady during requests', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Gift cards', exact: true }).click();
+  await page.locator('#country').selectOption('AF');
+
+  async function checkPending(path, selector, label, status) {
+    const release = Promise.withResolvers();
+    let requestCount = 0;
+    await page.route(path, async (route) => {
+      requestCount += 1;
+      await release.promise;
+      await route.continue();
+    });
+    const button = page.locator(selector);
+    const response = page.waitForResponse(path);
+    try {
+      await button.click();
+      await expect(button).toBeDisabled();
+      await expect(button).toHaveAccessibleName(label);
+      await expect(button).toHaveText(`${label} →`);
+      await expect(button).toHaveCSS('opacity', '1');
+      await expect(page.getByRole('status')).toHaveText(status);
+      await button.evaluate((element) => element.form.requestSubmit());
+    } finally {
+      release.resolve();
+    }
+    expect((await response).ok()).toBeTruthy();
+    expect(requestCount).toBe(1);
+  }
+
+  await checkPending('**/api/offers', '.destination button[type="submit"]', 'Find options', 'Checking available options.');
+  await page.getByRole('radio', { name: /local retail voucher/ }).check();
+  await page.getByLabel('Address for an XPI refund').fill(refund);
+  await checkPending('**/api/orders', '.options button[type="submit"]', 'Get XPI quote', 'Preparing your XPI quote.');
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('$5 local retail voucher');
 });
 
 test('airtime clears hidden country and commits only a verified carrier correction', async ({ page, request }) => {
