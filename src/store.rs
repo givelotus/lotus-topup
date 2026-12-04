@@ -159,7 +159,7 @@ impl Store {
               refund_address,chain_profile,created_at,expires_at,settle_by)
              SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,now,
               now + interval '5 minutes',now + interval '35 minutes' FROM boundary
-             ON CONFLICT (idempotency_hash) DO NOTHING",
+             ON CONFLICT DO NOTHING",
         )
         .bind(order_id)
         .bind(creation_key.as_slice())
@@ -179,7 +179,7 @@ impl Store {
         .await?;
         let order = lookup_order(&self.pool, &creation_key)
             .await?
-            .ok_or(StoreError::MissingReceipt)?;
+            .ok_or(StoreError::Conflict)?;
         self.validate_replay(&order, &target, offer_id, refund)?;
         self.checkout(order, receipt_token, return_token).await
     }
@@ -329,17 +329,22 @@ impl Store {
         tx: &mut Transaction<'_, Postgres>,
         order: &mut Order,
     ) -> Result<(), StoreError> {
-        let outputs = self.chain.outputs(&order.payment_address).await?;
+        let snapshot = self.chain.outputs(&order.payment_address).await?;
+        let outputs = snapshot.outputs;
         if outputs.iter().any(|output| !output.valid()) {
             return Err(ChainError.into());
         }
         let now = sqlx::query_scalar::<_, DateTime<Utc>>("SELECT clock_timestamp()")
             .fetch_one(&mut **tx)
             .await?;
-        sqlx::query("UPDATE chain_outputs SET canonical=false, confirmations=0 WHERE order_id=$1")
-            .bind(order.id)
-            .execute(&mut **tx)
-            .await?;
+        sqlx::query(
+            "UPDATE chain_outputs SET canonical=false, confirmations=0
+                     WHERE order_id=$1 AND ($2 OR confirmations > 0)",
+        )
+        .bind(order.id)
+        .bind(snapshot.mempool_complete)
+        .execute(&mut **tx)
+        .await?;
         for output in outputs.iter().filter(|output| output.canonical) {
             let inserted = sqlx::query(
                 "INSERT INTO chain_outputs
@@ -414,7 +419,9 @@ impl Store {
                 .execute(&mut **tx)
                 .await?;
             } else if now >= order.settle_by
-                || (now >= order.expires_at && timely_seen < order.price_atoms)
+                || (snapshot.mempool_complete
+                    && now >= order.expires_at
+                    && timely_seen < order.price_atoms)
             {
                 order.disposition = "refund".into();
                 order.state = "expired".into();
@@ -822,7 +829,7 @@ impl Store {
             .bind(job.order_id)
             .fetch_one(&self.pool)
             .await?;
-        let live = self.chain.outputs(&order.payment_address).await?;
+        let live = self.chain.outputs(&order.payment_address).await?.outputs;
         let rows = sqlx::query_as::<_, (String,i32,i64)>(
             "SELECT o.txid,o.vout,o.atoms FROM chain_outputs o JOIN refund_inputs r
              ON (r.chain_profile,r.txid,r.vout)=(o.chain_profile,o.txid,o.vout) WHERE r.job_id=$1 ORDER BY o.txid,o.vout",

@@ -74,6 +74,11 @@ pub enum BroadcastStatus {
     Confirmed,
 }
 
+pub struct PaymentSnapshot {
+    pub outputs: Vec<PaymentOutput>,
+    pub mempool_complete: bool,
+}
+
 #[async_trait]
 pub trait Chain: Send + Sync {
     fn profile(&self) -> &'static NetworkProfile {
@@ -81,8 +86,8 @@ pub trait Chain: Send + Sync {
     }
     /// An order's unique, exclusively-controlled current-Lotus payment address.
     fn address(&self, order: Uuid) -> Result<String, ChainError>;
-    /// A complete, coherent snapshot. Absence after a successful observation removes an outpoint.
-    async fn outputs(&self, address: &str) -> Result<Vec<PaymentOutput>, ChainError>;
+    /// Confirmed results are complete. Mempool absence is meaningful only when marked complete.
+    async fn outputs(&self, address: &str) -> Result<PaymentSnapshot, ChainError>;
     /// Assemble a refund whose signed bytes can safely be stored and broadcast repeatedly.
     async fn prepare_refund(
         &self,

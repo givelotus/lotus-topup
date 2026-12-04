@@ -18,7 +18,8 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{
-    BroadcastStatus, Chain, ChainError, NetworkProfile, PreparedRefund, RefundInput, RefundLease,
+    BroadcastStatus, Chain, ChainError, NetworkProfile, PaymentSnapshot, PreparedRefund,
+    RefundInput, RefundLease,
 };
 use crate::{
     crypto::Keys,
@@ -517,11 +518,8 @@ impl NativeChain {
         Err(ChainError)
     }
 
-    async fn provisional(
-        &self,
-        root: &Hash32,
-        mempool: &Mempool,
-    ) -> Result<Vec<PaymentOutput>, ChainError> {
+    async fn provisional(&self, root: &Hash32) -> Result<Vec<PaymentOutput>, ChainError> {
+        let mempool: Mempool = self.rpc("getrawmempool", json!([false, true])).await?;
         if mempool.txids.len() > MAX_MEMPOOL_TRANSACTIONS {
             return Err(ChainError);
         }
@@ -555,6 +553,10 @@ impl NativeChain {
                     payments.push(payment);
                 }
             }
+        }
+        let end: Mempool = self.rpc("getrawmempool", json!([false, true])).await?;
+        if mempool != end {
+            return Err(ChainError);
         }
         Ok(payments)
     }
@@ -807,14 +809,21 @@ impl Chain for NativeChain {
         )
     }
 
-    async fn outputs(&self, address: &str) -> Result<Vec<PaymentOutput>, ChainError> {
+    async fn outputs(&self, address: &str) -> Result<PaymentSnapshot, ChainError> {
         let root = chain_address(address, self.profile.address_network)?.branch_root();
         let anchor = self.anchor().await?;
-        let mempool: Mempool = self.rpc("getrawmempool", json!([false, true])).await?;
-        let (indexed, provisional) = tokio::try_join!(
-            self.indexed_coins(&root, false, &anchor),
-            self.provisional(&root, &mempool),
-        )?;
+        let scan_mempool = async {
+            if self.profile.address_network == Network::Testnet {
+                let timeout = std::time::Duration::from_secs(3);
+                return Ok(tokio::time::timeout(timeout, self.provisional(&root))
+                    .await
+                    .ok()
+                    .and_then(Result::ok));
+            }
+            self.provisional(&root).await.map(Some)
+        };
+        let (indexed, provisional) =
+            tokio::try_join!(self.indexed_coins(&root, false, &anchor), scan_mempool)?;
         let mut outputs: Vec<PaymentOutput> = indexed
             .into_iter()
             .filter(|coin| !coin.coinbase || coin.payment.confirmations > COINBASE_MATURITY)
@@ -824,17 +833,18 @@ impl Chain for NativeChain {
             .iter()
             .map(|payment| (payment.txid.clone(), payment.vout))
             .collect();
+        let mempool_complete = provisional.is_some();
         outputs.extend(
             provisional
+                .unwrap_or_default()
                 .into_iter()
                 .filter(|payment| !keys.contains(&(payment.txid.clone(), payment.vout))),
         );
         self.check_tip(&anchor).await?;
-        let end: Mempool = self.rpc("getrawmempool", json!([false, true])).await?;
-        if mempool != end {
-            return Err(ChainError);
-        }
-        Ok(outputs)
+        Ok(PaymentSnapshot {
+            outputs,
+            mempool_complete,
+        })
     }
 
     async fn prepare_refund(
@@ -1182,7 +1192,12 @@ mod tests {
         };
         let keys = Keys::new(&[4; 32]);
         let order = Uuid::from_u128(42);
-        let order_key = SecretKey::from_bytes(keys.address_key(order.as_bytes())).unwrap();
+        let key_scope = if testnet {
+            [b"current-lotus-testnet/order/".as_slice(), order.as_bytes()].concat()
+        } else {
+            order.as_bytes().to_vec()
+        };
+        let order_key = SecretKey::from_bytes(keys.address_key(&key_scope)).unwrap();
         let recipient =
             Address::from_xonly_pubkey(profile.address_network, &order_key.xonly_public_key().0);
         let root = hex::encode(recipient.branch_root());
@@ -1236,6 +1251,8 @@ mod tests {
         );
         let wrong_tip = Arc::new(AtomicBool::new(false));
         let wrong_tip_for_rpc = Arc::clone(&wrong_tip);
+        let crowded = Arc::new(AtomicBool::new(false));
+        let crowded_for_rpc = Arc::clone(&crowded);
         let rpc_checkpoint = checkpoint_rpc.clone();
         let app = Router::new()
             .route(
@@ -1246,6 +1263,7 @@ mod tests {
                     let rpc_checkpoint = rpc_checkpoint.clone();
                     let rpc_tip = rpc_tip.clone();
                     let wrong_tip = Arc::clone(&wrong_tip_for_rpc);
+                    let crowded = Arc::clone(&crowded_for_rpc);
                     async move {
                         let result = match body["method"].as_str().unwrap() {
                             "getnetworkinfo" => {
@@ -1260,6 +1278,12 @@ mod tests {
                                 json!("99".repeat(32))
                             }
                             "getbestblockhash" => json!(rpc_tip),
+                            "getrawmempool" if crowded.load(Ordering::SeqCst) => {
+                                let txids: Vec<_> = (0..=MAX_MEMPOOL_TRANSACTIONS)
+                                    .map(|n| format!("{n:064x}"))
+                                    .collect();
+                                json!({"txids":txids,"mempool_sequence":8})
+                            }
                             "getrawmempool" => {
                                 json!({"txids":[provisional_rpc],"mempool_sequence":7})
                             }
@@ -1305,15 +1329,29 @@ mod tests {
             checkpoint: checkpoint_rpc,
             confirmations: 1,
         };
-        let outputs = chain.outputs(&recipient.encode()).await.unwrap();
+        let address = chain.address(order).unwrap();
+        assert_eq!(address, recipient.encode());
+        let snapshot = chain.outputs(&address).await.unwrap();
+        assert!(snapshot.mempool_complete);
+        let outputs = snapshot.outputs;
         assert_eq!(outputs.len(), 2);
         assert_eq!(outputs[0].confirmations, 2);
         assert_eq!(outputs[0].atoms, 1_300_000);
         assert_eq!(outputs[1].txid, provisional_payment.txid);
         assert_eq!(outputs[1].confirmations, 0);
         assert_eq!(outputs[1].atoms, 700_001);
+        crowded.store(true, Ordering::SeqCst);
+        let crowded_snapshot = chain.outputs(&address).await;
+        if testnet {
+            let snapshot = crowded_snapshot.unwrap();
+            assert!(!snapshot.mempool_complete);
+            assert_eq!(snapshot.outputs.len(), 1);
+            assert_eq!(snapshot.outputs[0].confirmations, 2);
+        } else {
+            assert!(crowded_snapshot.is_err());
+        }
         wrong_tip.store(true, Ordering::SeqCst);
-        assert!(chain.outputs(&recipient.encode()).await.is_err());
+        assert!(chain.outputs(&address).await.is_err());
         server.abort();
     }
 }
