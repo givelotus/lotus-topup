@@ -546,40 +546,60 @@ impl NativeChain {
             .execute(&mut *transaction)
             .await
             .map_err(|_| ChainError)?;
+        let unsigned = sqlx::query_scalar::<_, bool>(
+            "SELECT payload IS NULL AND broadcast_id IS NULL FROM refund_jobs WHERE id=$1 FOR UPDATE",
+        )
+        .bind(job)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|_| ChainError)?;
+        if unsigned != Some(true) {
+            return Err(ChainError);
+        }
+
         let existing: Option<(String, i32)> =
             sqlx::query_as("SELECT txid, vout FROM refund_fee_reservations WHERE job_id = $1")
                 .bind(job)
                 .fetch_optional(&mut *transaction)
                 .await
                 .map_err(|_| ChainError)?;
-        let mut selected = None;
-        for coin in coins {
-            if coin.spent
-                || coin.payment.confirmations < self.confirmations
-                || (coin.coinbase && coin.payment.confirmations <= COINBASE_MATURITY)
-                || u64::try_from(coin.payment.atoms).map_err(|_| ChainError)? < fee
+        let usable = |coin: &Coin| {
+            !coin.spent
+                && coin.payment.confirmations >= self.confirmations
+                && (!coin.coinbase || coin.payment.confirmations > COINBASE_MATURITY)
+                && u64::try_from(coin.payment.atoms).is_ok_and(|amount| amount >= fee)
+        };
+        if let Some((txid, vout)) = existing {
+            if let Some(coin) = coins
+                .iter()
+                .find(|coin| usable(coin) && coin.payment.txid == txid && coin.payment.vout == vout)
             {
-                continue;
+                transaction.commit().await.map_err(|_| ChainError)?;
+                return Ok(coin.payment.clone());
             }
-            if let Some((hash, index)) = existing.as_ref() {
-                if (&coin.payment.txid, coin.payment.vout) != (hash, *index) {
-                    continue;
-                }
-            } else {
-                let reservation = sqlx::query(
-                    "INSERT INTO refund_fee_reservations (job_id, txid, vout) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING"
-                ).bind(job).bind(&coin.payment.txid).bind(coin.payment.vout)
-                    .execute(&mut *transaction).await.map_err(|_| ChainError)?;
-                if reservation.rows_affected() != 1 {
-                    continue;
-                }
-            }
-            selected = Some(coin.payment);
-            break;
+            // An orphaned fee input can be replaced only while the job is unsigned.
+            sqlx::query("DELETE FROM refund_fee_reservations WHERE job_id=$1")
+                .bind(job)
+                .execute(&mut *transaction)
+                .await
+                .map_err(|_| ChainError)?;
         }
-        let selected = selected.ok_or(ChainError)?;
-        transaction.commit().await.map_err(|_| ChainError)?;
-        Ok(selected)
+        for coin in coins.into_iter().filter(usable) {
+            let reservation = sqlx::query(
+                "INSERT INTO refund_fee_reservations (job_id, txid, vout) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+            )
+            .bind(job)
+            .bind(&coin.payment.txid)
+            .bind(coin.payment.vout)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|_| ChainError)?;
+            if reservation.rows_affected() == 1 {
+                transaction.commit().await.map_err(|_| ChainError)?;
+                return Ok(coin.payment);
+            }
+        }
+        Err(ChainError)
     }
 }
 
