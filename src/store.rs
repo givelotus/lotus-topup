@@ -1,7 +1,7 @@
 use crate::{
     chain::{BroadcastStatus, Chain, ChainError, PreparedRefund, RefundInput, RefundLease},
     crypto::{CryptoError, Keys, hash},
-    model::{Offer, REGTEST_PROFILE, Receipt, Target, xpi},
+    model::{Offer, Receipt, Target, xpi},
     oracle::{OracleError, Price, PriceOracle, quote_atoms},
     providers::{Outcome, ProviderError, Providers},
 };
@@ -174,7 +174,7 @@ impl Store {
         .bind(amount)
         .bind(address)
         .bind(refund)
-        .bind(REGTEST_PROFILE)
+        .bind(self.chain.profile().id)
         .execute(&self.pool)
         .await?;
         let order = lookup_order(&self.pool, &creation_key)
@@ -348,7 +348,7 @@ impl Store {
                  ON CONFLICT (chain_profile,txid,vout) DO UPDATE SET
                   canonical=EXCLUDED.canonical,confirmations=EXCLUDED.confirmations
                  WHERE chain_outputs.order_id=EXCLUDED.order_id AND chain_outputs.atoms=EXCLUDED.atoms",
-            ).bind(REGTEST_PROFILE).bind(&output.txid).bind(output.vout).bind(order.id)
+            ).bind(self.chain.profile().id).bind(&output.txid).bind(output.vout).bind(order.id)
                 .bind(output.atoms).bind(now).bind(output.confirmations).execute(&mut **tx).await?;
             if inserted.rows_affected() != 1 {
                 return Err(ChainError.into());
@@ -460,7 +460,7 @@ impl Store {
         refund: i64,
     ) -> Result<(), StoreError> {
         sqlx::query("UPDATE chain_outputs SET principal_atoms=$1,refund_atoms=$2 WHERE chain_profile=$3 AND txid=$4 AND vout=$5")
-            .bind(principal).bind(refund).bind(REGTEST_PROFILE).bind(&coin.txid).bind(coin.vout)
+            .bind(principal).bind(refund).bind(self.chain.profile().id).bind(&coin.txid).bind(coin.vout)
             .execute(&mut **tx).await?;
         Ok(())
     }
@@ -511,7 +511,7 @@ impl Store {
                 self.allocate(tx, coin, coin.atoms - refund, *refund)
                     .await?;
                 sqlx::query("INSERT INTO refund_inputs (chain_profile,txid,vout,job_id,principal_atoms,refund_atoms) VALUES ($1,$2,$3,$4,$5,$6)")
-                    .bind(REGTEST_PROFILE).bind(&coin.txid).bind(coin.vout).bind(id)
+                    .bind(self.chain.profile().id).bind(&coin.txid).bind(coin.vout).bind(id)
                     .bind(coin.atoms - refund).bind(refund).execute(&mut **tx).await?;
             }
         }

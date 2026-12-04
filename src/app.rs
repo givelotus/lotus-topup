@@ -30,6 +30,7 @@ pub struct Site {
     pub brand: String,
     pub public_origin: String,
     pub vase_origin: String,
+    pub vase_web_intents: bool,
     pub markups: [i32; 4],
     pub mock_key: Option<String>,
     pub asset_dir: PathBuf,
@@ -112,16 +113,21 @@ struct PublicSite<'a> {
     network: &'static str,
     caip2: &'static str,
     minimum_payment: &'static str,
+    address_hrp: &'static str,
+    vase_web_intents: bool,
 }
 
 async fn site(State(app): State<App>) -> Response {
+    let profile = app.store.chain.profile();
     Json(PublicSite {
         brand: &app.site.brand,
         vase_url: &app.site.vase_origin,
         public_origin: &app.site.public_origin,
-        network: "Current Lotus regtest",
-        caip2: "bip122:1974af31d01f0a6fdc73ce1d3cd26074",
+        network: profile.label,
+        caip2: profile.caip2,
         minimum_payment: "0.546",
+        address_hrp: profile.address_network.hrp(),
+        vase_web_intents: app.site.vase_web_intents,
     })
     .into_response()
 }
@@ -210,7 +216,10 @@ async fn create(
     }
     let markup = app.site.markup(&input.target);
     let target = input.target.normalize()?;
-    let refund = canonical_refund(&input.refund_address)?;
+    let refund = canonical_refund(
+        &input.refund_address,
+        app.store.chain.profile().address_network,
+    )?;
     Ok(Json(
         app.store
             .create(
@@ -260,7 +269,10 @@ async fn mock_payments(
     {
         return Err(ApiError(StatusCode::NOT_FOUND, "Not found.".into()));
     }
-    if !input.payment.valid() || canonical_refund(&input.address)? != input.address {
+    if !input.payment.valid()
+        || canonical_refund(&input.address, app.store.chain.profile().address_network)?
+            != input.address
+    {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             "Invalid fixture output.".into(),

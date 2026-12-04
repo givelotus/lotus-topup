@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fmt};
 use thiserror::Error;
 
-pub const REGTEST_PROFILE: &str = "lotus-v2-regtest-0464de78";
 pub const MAX_ATOMS: i64 = 1 << 62;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,8 +38,8 @@ pub enum InvalidTarget {
     Blocked,
     #[error("Enter a valid meter or account number.")]
     Meter,
-    #[error("Enter a current Lotus regtest receive address.")]
-    RefundAddress,
+    #[error("Enter a current Lotus receive address beginning with {0}1.")]
+    RefundAddress(&'static str),
 }
 
 pub fn country(value: &str) -> Result<String, InvalidTarget> {
@@ -86,13 +85,14 @@ pub fn normalize_phone(input: &str) -> Result<(String, String), InvalidTarget> {
     ))
 }
 
-pub fn canonical_refund(input: &str) -> Result<String, InvalidTarget> {
+pub fn canonical_refund(input: &str, network: Network) -> Result<String, InvalidTarget> {
+    let invalid = || InvalidTarget::RefundAddress(network.hrp());
     if input.len() > 80 {
-        return Err(InvalidTarget::RefundAddress);
+        return Err(invalid());
     }
-    let address = Address::decode(input.trim()).map_err(|_| InvalidTarget::RefundAddress)?;
-    if address.network != Network::Regtest {
-        return Err(InvalidTarget::RefundAddress);
+    let address = Address::decode(input.trim()).map_err(|_| invalid())?;
+    if address.network != network {
+        return Err(invalid());
     }
     Ok(address.encode())
 }

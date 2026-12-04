@@ -28,6 +28,19 @@ test('amount comparison is exact and handles a sub-floor final partial', () => {
   assert.equal(remainingForWallet('0.546001', '0.546'), '0.546001');
 });
 
+test('public testnet uses txpi and opens the hosted wallet without a checkout intent', () => {
+  const testnet = address.replace(/^rxpi/, 'txpi');
+  const makeLinks = (receiver, options) =>
+    paymentLinks('http://localhost:4173', 'https://wallet.lotus.net', path, receiver, '1.000001', options);
+  assert.deepEqual(makeLinks(testnet, { hrp: 'txpi', intent: false }), {
+    web: 'https://wallet.lotus.net/live.html',
+    native: `lotus:${testnet}?amount=1.000001`,
+  });
+  assert.throws(() => makeLinks(address, { hrp: 'txpi' }));
+  assert.throws(() => makeLinks(testnet));
+  assert.equal(new URL(makeLinks(testnet, { hrp: 'txpi' }).web).pathname, '/send');
+});
+
 test('connector appears only with positive current payment and confirmation capability', () => {
   const response = {
     protocol: 'lotus-connect/1', type: 'handshake-ack', fixtureOnly: false,

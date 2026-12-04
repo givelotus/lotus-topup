@@ -1,6 +1,6 @@
 use lotus_topup::{
     app::{App, Site, router},
-    chain::{Chain, mock::MockChain, native::NativeChain},
+    chain::{Chain, REGTEST, TESTNET, mock::MockChain, native::NativeChain},
     config::{ChainMode, Config, http_client},
     crypto::{Keys, hash},
     oracle::{ExplorerOracle, FixedOracle, PriceOracle},
@@ -40,24 +40,31 @@ async fn start() -> Result<(), String> {
             Arc::new(MockChain::new(pool.clone(), keys.clone())),
             "mock-regtest".into(),
         ),
-        ChainMode::Regtest => {
-            let native = NativeChain::from_env(
-                pool.clone(),
-                keys.clone(),
-                http.clone(),
-                config.confirmations,
-            )
-            .await
-            .map_err(|_| "Current Lotus regtest identity verification failed.")?;
+        ChainMode::Regtest | ChainMode::Testnet => {
+            let profile = if config.chain_mode == ChainMode::Testnet {
+                &TESTNET
+            } else {
+                &REGTEST
+            };
+            let native =
+                NativeChain::from_env(pool.clone(), keys.clone(), profile, config.confirmations)
+                    .await
+                    .map_err(|_| format!("{} node identity verification failed.", profile.label))?;
             eprintln!(
-                "Local regtest refund reserve address {}",
+                "{} refund reserve address {}",
+                profile.label,
                 native
                     .reserve_address()
                     .map_err(|_| "Unable to derive the fixture refund reserve.")?
             );
-            let checkpoint = std::env::var("LOTUS_REGTEST_BLOCK_ONE")
-                .map_err(|_| "Missing regtest checkpoint.")?;
-            (Arc::new(native), format!("native-regtest:{checkpoint}"))
+            let installation = if config.chain_mode == ChainMode::Testnet {
+                profile.id.to_owned()
+            } else {
+                let checkpoint = std::env::var("LOTUS_REGTEST_BLOCK_ONE")
+                    .map_err(|_| "Missing regtest checkpoint.")?;
+                format!("native-regtest:{checkpoint}")
+            };
+            (Arc::new(native), installation)
         }
     };
     let key_id = hash(keys.token(b"database", b"installation"));
@@ -93,6 +100,7 @@ async fn start() -> Result<(), String> {
             brand: config.brand,
             public_origin: config.public_origin.origin().ascii_serialization(),
             vase_origin: config.vase_origin.origin().ascii_serialization(),
+            vase_web_intents: config.vase_web_intents,
             markups: config.markup,
             mock_key: config.mock_key,
             asset_dir: config.asset_dir,

@@ -1,5 +1,5 @@
 const tokenPath = /^\/r\/[A-Za-z0-9_-]{43}$/;
-const regtestAddress = /^rxpi1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{61}$/;
+const paymentAddress = /^(?:rxpi|txpi)1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{61}$/;
 const decimalPattern = /^(?:0|[1-9][0-9]{0,12})(?:\.[0-9]{1,6})?$/;
 const units = 1_000_000n;
 const maxPayment = 1n << 62n;
@@ -14,14 +14,17 @@ export function atoms(amount) {
   return BigInt(whole) * units + BigInt(fraction.padEnd(6, '0'));
 }
 
-export function paymentLinks(origin, vase, path, address, amount) {
+export function paymentLinks(origin, vase, path, address, amount, { hrp = 'rxpi', intent = true } = {}) {
   const exact = atoms(amount);
-  if (!paymentPath(path) || !regtestAddress.test(address) || exact <= 0n || exact > maxPayment) {
+  if (!paymentPath(path) || !paymentAddress.test(address) || !address.startsWith(`${hrp}1`)
+    || exact <= 0n || exact > maxPayment) {
     throw new Error('Invalid payment link.');
   }
-  const status = new URL(path, origin).href;
-  const payment = new URL('/send', vase);
-  payment.search = new URLSearchParams({ to: address, amount, return: status }).toString();
+  const payment = new URL(intent ? '/send' : '/live.html', vase);
+  if (intent) {
+    const status = new URL(path, origin).href;
+    payment.search = new URLSearchParams({ to: address, amount, return: status }).toString();
+  }
   return { web: payment.href, native: `lotus:${address}?amount=${amount}` };
 }
 

@@ -24,6 +24,17 @@ The optional regtest adapter checks a specific isolated current Lotus node, disa
 
 Fund the public refund reserve address printed on boot from the same regtest instance before running native refund scenarios.
 
+## Run against public testnet
+
+Run a dedicated current-Lotus node synced to `wss://testnet.lotus.net:11605/p2p/ws` with native Chronik enabled. Keep RPC and Chronik on loopback or a private container network. Set `LOTUS_TESTNET_RPC_URL`, `LOTUS_TESTNET_CHRONIK_URL`, `LOTUS_TESTNET_RPC_USER`, and `LOTUS_TESTNET_RPC_PASSWORD` for that node. For a node running on the Docker host, use `http://host.docker.internal:<port>`. The shop verifies the canonical `lotus-v2-public-testnet-2` genesis, block-one checkpoint, native signing chain ID and Chronik profile. The adapter requires a connected, synced testnet node and gives testnet orders their own database and address derivation.
+
+```sh
+TOPUP_PORT=42735 PUBLIC_ROOT_DOMAIN=http://localhost:42735 \
+  docker compose -p lotus-topup-testnet-shop -f docker-compose.yml -f docker-compose.testnet.yml up --build
+```
+
+Use a Vase receive address beginning with `txpi1`. The default hosted wallet opens in a separate tab for manual Send. Copy the shop’s payment address and exact amount into the wallet. The payment URI and QR are also available for compatible testnet wallets. A Web Vase instance with the checkout intent route can use `VASE_WEB_INTENTS=true` and its own trusted return allowlist. Testnet uses mock fulfillment. Fund the printed testnet refund reserve before testing refunds.
+
 ## White-label settings
 
 | Environment variable | Setting |
@@ -31,7 +42,7 @@ Fund the public refund reserve address printed on boot from the same regtest ins
 | `BRAND_NAME` | Name displayed in checkout, page title, and installation manifest, default `Top Up` |
 | `PUBLIC_ROOT_DOMAIN` | Exact HTTPS origin, or explicit loopback HTTP fixture |
 | `VASE_WEB_URL` | Exact Web Vase origin. Its return allowlist must contain the storefront origin. |
-| `TOPUP_PROVIDER` | `mock` for the admitted local profiles |
+| `TOPUP_PROVIDER` | `mock` for the admitted test profiles |
 | `MARKUP_BPS` | Default markup applied to cost, from 0 through 10000 basis points |
 | `MARKUP_BPS_AIRTIME`, `MARKUP_BPS_UTILITY`, `MARKUP_BPS_GIFTCARD`, `MARKUP_BPS_ESIM` | Category overrides. eSIM falls back to 2500 bps if neither override nor the generic value is set. |
 | `PRICE_ORACLE_URL` | Explorer price endpoint, default `https://explorer.givelotus.org/v1/explorer/price` |
