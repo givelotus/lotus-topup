@@ -31,6 +31,33 @@ async function fillQuote(page, options) {
   return checkout;
 }
 
+async function trackReceiptLayout(page) {
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.addInitScript(() => {
+    window.receiptShift = 0;
+    new PerformanceObserver((items) => {
+      for (const item of items.getEntries()) {
+        if (!item.hadRecentInput) window.receiptShift += item.value;
+      }
+    }).observe({ type: 'layout-shift', buffered: true });
+  });
+}
+
+async function positionInPaymentDetails(page) {
+  await page.getByRole('button', { name: 'Show QR code' }).click();
+  await expect(page.getByRole('img', { name: 'QR code for this Lotus payment' })).toBeVisible();
+  await page.getByText('Payment and refund addresses', { exact: true }).click();
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
+  // The browser excludes shifts close to input; observe asynchronous updates past that window.
+  await page.waitForTimeout(650);
+  return page.evaluate(() => window.receiptShift);
+}
+
+async function expectStableReceipt(page, baseline) {
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  expect((await page.evaluate(() => window.receiptShift)) - baseline).toBeLessThanOrEqual(0.02);
+}
+
 function atomic(value) {
   const [whole, fraction = ''] = value.split('.');
   return Number(whole) * 1_000_000 + Number(fraction.padEnd(6, '0'));
@@ -103,9 +130,11 @@ for (const [index, tab] of catalogs.entries()) {
   });
 }
 
-test('partial, mempool confirmation, and failed provider refund', async ({ page, request }) => {
+test('partial payment, mempool confirmation and refund keep a stable 320 px receipt', async ({ page, request }) => {
+  await trackReceiptLayout(page);
   await page.goto('/');
   const result = await fillQuote(page, { ...catalogs[0], phone: '+263 77 123 9999' });
+  const baseline = await positionInPaymentDetails(page);
   const address = result.receipt.payment_address;
   const atoms = atomic(result.receipt.expected);
   await injection(request, address, 1_000_000);
@@ -115,6 +144,17 @@ test('partial, mempool confirmation, and failed provider refund', async ({ page,
   await expect(page.getByText('Payment seen. Waiting for confirmation.')).toBeVisible();
   await injection(request, address, atoms - 1_000_000, { confirmations: 2, txid });
   await expect(page.getByText(`${result.receipt.expected} XPI refunded.`)).toBeVisible();
+  await expectStableReceipt(page, baseline);
+});
+
+test('utility token delivery preserves the 320 px receipt layout with open payment details', async ({ page, request }) => {
+  await trackReceiptLayout(page);
+  await page.goto('/');
+  const quote = await fillQuote(page, catalogs[1]);
+  const baseline = await positionInPaymentDetails(page);
+  await injection(request, quote.receipt.payment_address, atomic(quote.receipt.expected));
+  await expect(page.getByRole('heading', { name: 'Prepaid meter token' })).toBeVisible();
+  await expectStableReceipt(page, baseline);
 });
 
 test('all four destination blocks apply at the server and reach an inline browser state', async ({ page, request }) => {

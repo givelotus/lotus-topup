@@ -45,6 +45,8 @@ const error = ref('');
 const copyStatus = ref('');
 const offersHeading = ref(null);
 const receiptHeading = ref(null);
+const receiptStatus = ref(null);
+const paymentPanel = ref(null);
 const connector = shallowRef(null);
 const qr = ref('');
 const esimQr = ref('');
@@ -279,11 +281,22 @@ async function displayQr(value) {
   return encoder.toDataURL(value, { errorCorrectionLevel: 'M', margin: 2, scale: 4 });
 }
 
-watch([qrOpen, links], async () => {
+watch(() => Boolean(links.value), (payable, previouslyPayable) => {
+  if (payable || !previouslyPayable || !paymentPanel.value) return;
+  const focused = paymentPanel.value.contains(document.activeElement);
+  // The QR and address details can make the page longer than the settled receipt.
+  // Return to the receipt before removing those controls so the viewport won't clamp
+  // to the end of the shorter page with the new payment result below the fold.
+  if (focused || window.scrollY > 0) window.scrollTo({ top: 0, behavior: 'instant' });
+  if (focused) nextTick(() => receiptStatus.value?.focus({ preventScroll: true }));
+}, { flush: 'pre' });
+
+watch(() => qrOpen.value ? links.value?.native : null, async (paymentUri) => {
   const serial = ++qrSerial;
-  if (!qrOpen.value || !links.value) { qr.value = ''; return; }
+  qr.value = '';
+  if (!paymentUri) return;
   try {
-    const code = await displayQr(links.value.native);
+    const code = await displayQr(paymentUri);
     if (serial === qrSerial) qr.value = code;
   } catch {
     copyStatus.value = 'QR code unavailable. You can copy the payment link instead.';
@@ -427,9 +440,8 @@ onUnmounted(() => {
             <div><small>Order total</small><strong><bdi>{{ receipt.expected }} XPI</bdi></strong></div>
             <div><small>Confirmed</small><strong><bdi>{{ receipt.confirmed }} XPI</bdi></strong></div>
           </div>
-          <p class="message" :class="{ delivered: receipt.status === 'delivered' }" role="status" aria-live="polite">{{ statusText }}</p>
-          <p v-if="receipt.status === 'delivered' && receipt.refunded !== '0'" class="helper">Excess returned: <bdi>{{ receipt.refunded }} XPI</bdi>.</p>
-          <p v-if="receipt.status === 'delivered' && receipt.pending_refund !== '0'" class="helper" role="status">Excess refund in progress: <bdi>{{ receipt.pending_refund }} XPI</bdi>.</p>
+          <p ref="receiptStatus" tabindex="-1" class="message receipt-status"
+            :class="{ delivered: receipt.status === 'delivered' }" role="status" aria-live="polite">{{ statusText }}</p>
 
           <div v-if="receipt.refund_address" class="save">
             <button type="button" class="button secondary"
@@ -440,9 +452,9 @@ onUnmounted(() => {
           </div>
           <p v-else class="helper">Use the receipt link you saved before paying to see any codes or payment details.</p>
 
-          <div v-if="links" class="payment">
-            <p v-if="payableAmount === receipt.remaining" class="due">Pay <bdi>{{ payableAmount }} XPI</bdi> by {{ expiry }}.</p>
-            <p v-else class="due">The remaining <bdi>{{ receipt.remaining }} XPI</bdi> is below Vase’s minimum. Send <bdi>{{ payableAmount }} XPI</bdi> by {{ expiry }}. We’ll return the excess to your refund address.</p>
+          <p class="copy-status" role="status" aria-live="polite">{{ copyStatus }}</p>
+          <div v-if="links" ref="paymentPanel" class="payment">
+            <p class="due">Pay <bdi>{{ payableAmount }} XPI</bdi> by {{ expiry }}.</p>
             <a class="button primary" :href="links.web" rel="noreferrer">Pay in Web Vase <span aria-hidden="true">↗</span></a>
             <a class="button secondary" :href="links.native">Open Vase App <span aria-hidden="true">↗</span></a>
             <button type="button" class="button secondary" @click="copy(links.native, 'Payment URI copied.')">Copy Payment URI</button>
@@ -464,6 +476,7 @@ onUnmounted(() => {
               </dl>
             </details>
             <button v-if="connector" type="button" class="button secondary" @click="connectPayment">Pay with Lotus Connect</button>
+            <p v-if="payableAmount !== receipt.remaining" class="helper">The remaining <bdi>{{ receipt.remaining }} XPI</bdi> is below Vase’s minimum. We’ll return the excess to your refund address.</p>
           </div>
 
           <section v-if="receipt.delivery?.kind === 'utility'" class="artifact" aria-labelledby="token-title">
@@ -487,9 +500,12 @@ onUnmounted(() => {
               <button type="button" class="text-button" @click="copy(esimParts[1], 'Server address copied.')">Copy server address</button>
               <button type="button" class="text-button" @click="copy(esimParts[2], 'Activation code copied.')">Copy activation code</button>
             </div>
-            <div class="qr" v-if="esimQr"><img :src="esimQr" width="184" height="184" alt="eSIM activation QR code"></div>
+            <div class="qr"><img v-if="esimQr" :src="esimQr" width="184" height="184" alt="eSIM activation QR code"></div>
           </section>
-          <p class="copy-status" role="status" aria-live="polite">{{ copyStatus }}</p>
+          <div v-if="receipt.status === 'delivered' && (receipt.refunded !== '0' || (receipt.pending_refund && receipt.pending_refund !== '0'))" class="refund-details">
+            <p v-if="receipt.refunded !== '0'" class="helper">Excess returned: <bdi>{{ receipt.refunded }} XPI</bdi>.</p>
+            <p v-if="(receipt.pending_refund && receipt.pending_refund !== '0')" class="helper" role="status">Excess refund in progress: <bdi>{{ receipt.pending_refund }} XPI</bdi>.</p>
+          </div>
         </template>
       </div>
     </section>

@@ -189,6 +189,8 @@ button.button, a.button {
 .masked { font-size: .89rem; color: var(--quiet); margin-block-start: .45rem; overflow-wrap: anywhere; }
 .refund { margin-block-end: 1rem; }
 .message { margin-block: 1rem; background: #eef3ea; color: #294c3c; border-radius: .5rem; padding: .65rem .8rem; overflow-wrap: anywhere; }
+.receipt-status { display: flex; align-items: center; min-block-size: calc(3em + 1.3rem); line-height: 1.5; }
+.refund-details { margin-block-start: .5rem; }
 .message.error { color: #7c352a; background: #faede6; }
 .message.delivered { background: #e6f2d7; color: #254633; font-weight: 760; }
 .back { display: inline-block; color: #315d49; font-weight: 675; text-decoration: none; font-size: .87rem; margin-block-end: 1rem; }
@@ -219,7 +221,11 @@ summary { font-weight: 680; cursor: pointer; }
 .literal-list dd { margin: 0 0 .25rem; overflow-wrap: anywhere; font-family: ui-monospace, monospace; font-size: .86rem; }
 .artifact code { background: #f0f5ea; padding: .65rem; border-radius: .4rem; overflow-wrap: anywhere; }
 .copy-status { color: var(--quiet); font-size: .84rem; min-block-size: 1.45rem; margin-block-start: .6rem; }
+@media (max-width: 520px) {
+  .receipt-status { min-block-size: calc(4.5em + 1.3rem); }
+}
 @media (max-width: 370px) {
+  .receipt-status { min-block-size: calc(6em + 1.3rem); }
   .masthead, .frame { inline-size: calc(100% - 1.35rem); }
   .catalogs { padding-inline: .35rem; gap: .12rem; }
   .catalogs button span { flex-basis: 100%; }
