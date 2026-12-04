@@ -251,6 +251,17 @@ summary { font-weight: 680; cursor: pointer; }
 .literal-list dd { margin: 0 0 .25rem; overflow-wrap: anywhere; font-family: ui-monospace, monospace; font-size: .86rem; }
 .artifact code { background: #f0f5ea; padding: .65rem; border-radius: .4rem; overflow-wrap: anywhere; }
 .copy-status { color: var(--quiet); font-size: .84rem; min-block-size: 1.45rem; margin-block-start: .6rem; }
+@media (min-width: 48rem) {
+  .masthead { min-block-size: 4rem; }
+  .frame { margin-block-start: 1.5rem; }
+  .catalogs button { min-block-size: 2.75rem; }
+  .surface:not(.receipt) .edition { padding-block: 1.65rem; }
+  .destination { gap: .75rem; margin-block-start: 1rem; }
+  .options { margin-block-start: 1rem; padding-block-start: .8rem; }
+  .choices { margin-block: .65rem .85rem; }
+  .choice { padding-block: .5rem; }
+  .refund { margin-block-end: .75rem; }
+}
 @media (max-width: 520px) {
   .receipt-status { min-block-size: calc(4.5em + 1.3rem); }
 }
