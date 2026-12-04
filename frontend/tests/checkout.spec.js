@@ -205,18 +205,32 @@ test('the checkout stays stable on a slow 320 px lookup and compresses the initi
       }
     }).observe({ type: 'layout-shift', buffered: true });
   });
+  const lookupReady = Promise.withResolvers();
+  let lookupCount = 0;
   await page.route('**/api/offers', async (route) => {
-    const response = await route.fetch();
-    await new Promise((resolve) => setTimeout(resolve, 850));
-    await route.fulfill({ response });
+    lookupCount += 1;
+    await lookupReady.promise;
+    await route.continue();
   });
   await page.goto('/');
   const module = await page.locator('script[type="module"]').getAttribute('src');
   const shell = await request.get(module, { headers: { 'Accept-Encoding': 'gzip' } });
   expect(shell.headers()['content-encoding']).toBe('gzip');
   await page.getByLabel('Number receiving the top-up').fill('+263771234567');
-  await page.getByRole('button', { name: 'Find options' }).click();
-  await expect(page.getByRole('heading', { name: 'Choose a bundle' })).toBeVisible();
+  const submit = page.getByRole('button', { name: 'Find options' });
+  await submit.click();
+  try {
+    const checking = page.getByRole('button', { name: 'Checking…' });
+    await expect(checking).toBeDisabled();
+    await expect(checking).toHaveCSS('opacity', '1');
+    await checking.evaluate((button) => button.form.requestSubmit());
+  } finally {
+    lookupReady.resolve();
+  }
+  const heading = page.getByRole('heading', { name: 'Choose a bundle' });
+  await expect(heading).toBeInViewport();
+  await expect(heading).toBeFocused();
+  expect(lookupCount).toBe(1);
   expect(await page.evaluate(() => window.checkoutShift)).toBeLessThanOrEqual(0.02);
 });
 
