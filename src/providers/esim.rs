@@ -138,19 +138,9 @@ impl EsimAccessProvider {
                 }),
             )
             .await;
-        let delivery = record.ok().and_then(|value| {
-            if value.get("success").and_then(Value::as_bool) != Some(true) {
-                return None;
-            }
-            let entries = value.pointer("/obj/esimList").and_then(Value::as_array)?;
-            let [entry] = entries.as_slice() else {
-                return None;
-            };
-            entry
-                .get("ac")
-                .and_then(Value::as_str)
-                .map(|lpa| Delivery::Esim { lpa: lpa.into() })
-        });
+        let delivery = record
+            .ok()
+            .and_then(|value| activation_for_order(&value, &reference));
         match delivery {
             Some(delivery) => Outcome::Delivered {
                 reference,
@@ -162,6 +152,20 @@ impl EsimAccessProvider {
             },
         }
     }
+}
+
+fn activation_for_order(value: &Value, order: &str) -> Option<Delivery> {
+    if value.get("success")?.as_bool() != Some(true) {
+        return None;
+    }
+    let [entry] = value.pointer("/obj/esimList")?.as_array()?.as_slice() else {
+        return None;
+    };
+    if entry.get("orderNo")?.as_str()? != order {
+        return None;
+    }
+    let lpa = entry.get("ac")?.as_str()?;
+    Some(Delivery::Esim { lpa: lpa.into() })
 }
 
 fn package(target: &Target, record: &Value) -> Option<Offer> {
@@ -208,6 +212,22 @@ fn reference(raw: &str) -> Option<String> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)))
     .then(|| raw.to_owned())
+}
+
+#[cfg(test)]
+#[test]
+fn activation_must_belong_to_the_requested_order() {
+    let response = json!({
+        "success": true,
+        "obj": {
+            "esimList": [{"orderNo": "test1", "ac": "LPA:1$esim.example$fixture"}]
+        }
+    });
+    assert!(activation_for_order(&response, "test2").is_none());
+    assert!(matches!(
+        activation_for_order(&response, "test1"),
+        Some(Delivery::Esim { lpa }) if lpa == "LPA:1$esim.example$fixture"
+    ));
 }
 
 #[async_trait]
@@ -342,7 +362,7 @@ mod wire_tests {
             .route("/api/v1/open/esim/query", post(|State(fixture): State<Arc<Fixture>>, Json(body): Json<Value>| async move {
                 assert_eq!(body["orderNo"], "accepted-42");
                 fixture.artifact_reads.fetch_add(1, Ordering::SeqCst);
-                Json(json!({"success":true,"obj":{"esimList":[{"ac":"LPA:1$fixture.example.test$CODE-42"}]}}))
+                Json(json!({"success":true,"obj":{"esimList":[{"orderNo":"accepted-42","ac":"LPA:1$fixture.example.test$CODE-42"}]}}))
             }))
             .with_state(fixture.clone());
         let incoming = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

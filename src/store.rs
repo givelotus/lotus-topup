@@ -1,5 +1,5 @@
 use crate::{
-    chain::{BroadcastStatus, Chain, ChainError, PreparedRefund, RefundInput},
+    chain::{BroadcastStatus, Chain, ChainError, PreparedRefund, RefundInput, RefundLease},
     crypto::{CryptoError, Keys, hash},
     model::{Offer, REGTEST_PROFILE, Receipt, Target, xpi},
     oracle::{OracleError, Price, PriceOracle, quote_atoms},
@@ -847,7 +847,10 @@ impl Store {
         let refund = self
             .chain
             .prepare_refund(
-                job.id,
+                RefundLease {
+                    job: job.id,
+                    token: lease,
+                },
                 order.id,
                 &order.payment_address,
                 &order.refund_address,

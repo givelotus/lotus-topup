@@ -18,6 +18,12 @@ pub struct RefundInput {
     pub atoms: i64,
 }
 
+#[derive(Clone, Copy)]
+pub struct RefundLease {
+    pub job: Uuid,
+    pub token: Uuid,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreparedRefund {
     pub txid: String,
@@ -39,7 +45,7 @@ pub trait Chain: Send + Sync {
     /// Assemble a refund whose signed bytes can safely be stored and broadcast repeatedly.
     async fn prepare_refund(
         &self,
-        job: Uuid,
+        lease: RefundLease,
         order: Uuid,
         from: &str,
         to: &str,

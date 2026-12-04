@@ -1,4 +1,4 @@
-use super::{BroadcastStatus, Chain, ChainError, PreparedRefund, RefundInput};
+use super::{BroadcastStatus, Chain, ChainError, PreparedRefund, RefundInput, RefundLease};
 use crate::{
     crypto::{Keys, hash},
     model::PaymentOutput,
@@ -61,7 +61,7 @@ impl Chain for MockChain {
 
     async fn prepare_refund(
         &self,
-        job: Uuid,
+        lease: RefundLease,
         _order: Uuid,
         _from: &str,
         to: &str,
@@ -78,7 +78,7 @@ impl Chain for MockChain {
             return Err(ChainError);
         }
         let data = MockTransfer {
-            job,
+            job: lease.job,
             address: to.to_owned(),
             atoms,
         };

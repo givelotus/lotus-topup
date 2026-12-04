@@ -1,7 +1,10 @@
 use async_trait::async_trait;
 use lotus_core::address::{Address, Network};
 use lotus_topup::{
-    chain::{BroadcastStatus, Chain, ChainError, PreparedRefund, RefundInput, mock::MockChain},
+    chain::{
+        BroadcastStatus, Chain, ChainError, PreparedRefund, RefundInput, RefundLease,
+        mock::MockChain,
+    },
     crypto::Keys,
     model::{Category, Delivery, Offer, PaymentOutput, Target},
     oracle::FixedOracle,
@@ -460,7 +463,7 @@ impl Chain for ControlledRefunds {
 
     async fn prepare_refund(
         &self,
-        job: Uuid,
+        lease: RefundLease,
         order: Uuid,
         from: &str,
         to: &str,
@@ -471,7 +474,7 @@ impl Chain for ControlledRefunds {
             return Err(ChainError);
         }
         self.chain
-            .prepare_refund(job, order, from, to, atoms, coins)
+            .prepare_refund(lease, order, from, to, atoms, coins)
             .await
     }
 

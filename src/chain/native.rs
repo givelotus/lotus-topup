@@ -17,7 +17,7 @@ use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::{BroadcastStatus, Chain, ChainError, PreparedRefund, RefundInput};
+use super::{BroadcastStatus, Chain, ChainError, PreparedRefund, RefundInput, RefundLease};
 use crate::{
     crypto::Keys,
     model::{MAX_ATOMS, PaymentOutput},
@@ -535,7 +535,7 @@ impl NativeChain {
 
     async fn reserve(
         &self,
-        job: Uuid,
+        lease: RefundLease,
         coins: Vec<Coin>,
         fee: u64,
     ) -> Result<PaymentOutput, ChainError> {
@@ -546,14 +546,17 @@ impl NativeChain {
             .execute(&mut *transaction)
             .await
             .map_err(|_| ChainError)?;
-        let unsigned = sqlx::query_scalar::<_, bool>(
-            "SELECT payload IS NULL AND broadcast_id IS NULL FROM refund_jobs WHERE id=$1 FOR UPDATE",
+        let job = lease.job;
+        let live_lease = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM refund_jobs WHERE id=$1 AND lease=$2 AND
+             lease_until>clock_timestamp() AND payload IS NULL AND broadcast_id IS NULL FOR UPDATE",
         )
         .bind(job)
+        .bind(lease.token)
         .fetch_optional(&mut *transaction)
         .await
         .map_err(|_| ChainError)?;
-        if unsigned != Some(true) {
+        if live_lease.is_none() {
             return Err(ChainError);
         }
 
@@ -754,7 +757,7 @@ impl Chain for NativeChain {
 
     async fn prepare_refund(
         &self,
-        job: Uuid,
+        lease: RefundLease,
         order: Uuid,
         from: &str,
         to: &str,
@@ -819,7 +822,7 @@ impl Chain for NativeChain {
             )
             .await?;
         self.check_tip(&anchor).await?;
-        let reserved = self.reserve(job, reserve_coins, minimum_reserve).await?;
+        let reserved = self.reserve(lease, reserve_coins, minimum_reserve).await?;
         let reserve_key = self.reserve_secret()?;
         let reserve =
             RefundSpend::new(&reserved.txid, reserved.vout, reserved.atoms, &reserve_key)?;
@@ -867,7 +870,112 @@ impl Chain for NativeChain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        chain::mock::MockChain,
+        model::{Category, Target},
+        oracle::FixedOracle,
+        providers::Providers,
+        store::Store,
+    };
     use lotus_core::schnorr::XOnlyPublicKey;
+    use std::sync::Arc;
+
+    #[sqlx::test]
+    async fn stale_refund_worker_cannot_replace_its_successors_fee_coin(pool: PgPool) {
+        let keys = Keys::new(&[12; 32]);
+        let store = Store {
+            providers: Arc::new(Providers::mock(&pool)),
+            chain: Arc::new(MockChain::new(pool.clone(), keys.clone())),
+            pool: pool.clone(),
+            keys: keys.clone(),
+            oracle: Arc::new(FixedOracle("0.25".into())),
+            confirmations: 1,
+        };
+        let target = Target {
+            category: Category::Airtime,
+            country: "ZW".into(),
+            account: Some("+263771234567".into()),
+        };
+        let offer = store.offers(&target).await.unwrap().remove(0);
+        store
+            .create(
+                &Uuid::new_v4().to_string(),
+                target,
+                &offer.id,
+                &Address::from_branch_root(Network::Regtest, [11; 32]).encode(),
+                0,
+            )
+            .await
+            .unwrap();
+        let endpoint = "http://127.0.0.1:1";
+        let http = Client::new();
+        let chain = NativeChain {
+            pool: pool.clone(),
+            keys,
+            rpc: RpcClient::with_client(endpoint, RpcAuth::None, http.clone()),
+            explorer: Url::parse(endpoint).unwrap(),
+            http,
+            checkpoint: String::new(),
+            confirmations: 1,
+        };
+        let original = RefundLease {
+            job: Uuid::new_v4(),
+            token: Uuid::new_v4(),
+        };
+        let successor = RefundLease {
+            job: original.job,
+            token: Uuid::new_v4(),
+        };
+        sqlx::query(
+            "INSERT INTO refund_jobs (id, order_id, atoms, lease, lease_until)
+             SELECT $1, id, 1000, $2, clock_timestamp() + interval '1 minute' FROM orders",
+        )
+        .bind(original.job)
+        .bind(original.token)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let coin = |tag| Coin {
+            payment: PaymentOutput {
+                txid: hex::encode([tag; 32]),
+                vout: 0,
+                atoms: 2_000,
+                confirmations: 3,
+                canonical: true,
+            },
+            coinbase: false,
+            spent: false,
+        };
+        chain.reserve(original, vec![coin(1)], 1_000).await.unwrap();
+        sqlx::query("UPDATE refund_jobs SET lease_until=clock_timestamp() WHERE id=$1")
+            .bind(original.job)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(chain.reserve(original, vec![coin(2)], 1_000).await.is_err());
+        sqlx::query(
+            "UPDATE refund_jobs SET lease=$2, lease_until=clock_timestamp() + interval '1 minute'
+             WHERE id=$1",
+        )
+        .bind(successor.job)
+        .bind(successor.token)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let current = chain
+            .reserve(successor, vec![coin(2)], 1_000)
+            .await
+            .unwrap();
+        assert!(chain.reserve(original, vec![coin(1)], 1_000).await.is_err());
+        let persisted: String =
+            sqlx::query_scalar("SELECT txid FROM refund_fee_reservations WHERE job_id=$1")
+                .bind(successor.job)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(current.txid, coin(2).payment.txid);
+        assert_eq!(persisted, current.txid);
+    }
 
     #[test]
     fn fixture_origins_exclude_network_and_redirect_inputs() {
