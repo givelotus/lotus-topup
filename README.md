@@ -45,14 +45,14 @@ The production adapters implement the Reloadly airtime, utility and gift card AP
 
 ## Test
 
+Set `DATABASE_URL` to a disposable local Postgres fixture with permission to create temporary databases. The Rust unit and integration suites both include database-backed cases.
+
 ```sh
 npm --prefix frontend ci
 npm --prefix frontend run build
 npm --prefix frontend test
-cargo test --locked --lib
+cargo test --locked
 ```
-
-The Postgres suite creates temporary databases. Point `DATABASE_URL` at a disposable local Postgres fixture user with database creation privileges before running `cargo test --locked`.
 
 Run the browser suite against the isolated Compose stack with its mock route enabled. Use the same randomly generated key at Compose start and in the Playwright process.
 
@@ -69,7 +69,7 @@ The browser suite covers all four catalogs, mobile and desktop receipts, partial
 
 Only canonical, adequately confirmed current-Lotus payments are eligible for fulfillment. A five-minute quote can accumulate more than one payment, and canonical replacements retain their own first observation. Postgres claims provider and refund work durably. The application saves acceptance and its provider reference before requesting any activation or redemption code. Following an ambiguous eSIM Access response, the application can replay the committed request with the original transaction ID for up to five minutes from dispatch. It never changes the transaction ID, SKU, quantity or price. Other uncertain purchases are reconciled using the original provider report. The wallet return token grants status only. Delivery details require the separate secret receipt link.
 
-A refund is made in XPI to the address chosen before payment. A prepared refund has a committed transaction ID and exact transaction bytes. A retry uses those same bytes. If an input reorgs before signing and persistence, the application releases the unprepared reservation and recalculates the refund for remaining canonical inputs. Confirmed refunds are checked for 24 hours and move back to pending if their confirmation is lost. An unresolved carrier response, refund confirmation, or deep reorg shows as pending or under review.
+A refund is made in XPI to the address chosen before payment. A prepared refund has a committed transaction ID and exact transaction bytes. A retry uses those same bytes. If an input reorgs before signing and persistence, the application releases the unprepared reservation and recalculates the refund for remaining canonical inputs. Confirmed refunds are checked for 24 hours. A lost confirmation or unavailable chain observation returns the refund to a pending state until it can be verified again. Release readiness requires a durable resolution path for irrecoverably invalidated prepared refunds and eSIM orders still unresolved after the replay window.
 
 ## License
 

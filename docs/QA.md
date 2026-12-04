@@ -29,3 +29,14 @@ Existing default branches automatically trigger production delivery. Merge revie
 ## Candidate and merged results
 
 Candidate runs and the independent post-merge browser audit are pending.
+
+## Defects reproduced during candidate review
+
+| Severity | Persona and surface | Reproduction and regression | Ticket |
+|---|---|---|---|
+| P1 | Diaspora sender, private shop receipt | Save the bookmark from an active quote, compare the clipboard with the private URL, and reload the saved receipt with a fresh browser profile. | [Shop #2](https://github.com/givelotus/lotus-topup/issues/2) |
+| P2 | Zimbabwe learner and Kenya utility buyer, 320×568 | Leave payment details open during a partial payment or utility delivery. Layout Instability entries reached 0.119 and 0.211 respectively. Regress the async transitions and retain the recipient's place on the page. | [Shop #3](https://github.com/givelotus/lotus-topup/issues/3) |
+| P0 | Adverse timing, refund scheduler | Pause a worker after its chain snapshot, expire its lease, and let the successor choose a fee coin. The old worker must be unable to change the current reservation. | [Shop #4](https://github.com/givelotus/lotus-topup/issues/4) |
+| P0 | Adverse provider response, eSIM delivery | Return a different provider order number with a valid activation code. The purchase must stay pending and the code must remain private. | [Shop #5](https://github.com/givelotus/lotus-topup/issues/5) |
+| P1 | Shared-device learner and payout upgrade | Start the new API and sidecar against a persistent broker with the previous filters. Verify a single current payment and settlement through restart, preserving the historical consumer positions. | LearnGains #69 |
+| P1 | Shared-device learner, Account screen | Unlock the first learner, sign in as the second, and save a PIN. The original slot must still unlock the first learner, and refreshing the same learner's session must keep its active slot. | LearnGains #70 |
