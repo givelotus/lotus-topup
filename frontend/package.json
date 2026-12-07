@@ -4,17 +4,26 @@
   "type": "module",
   "version": "0.1.0",
   "scripts": {
-    "build": "vite build",
+    "dev": "nuxt dev --host 127.0.0.1",
+    "build": "nuxt generate && node scripts/externalize-nuxt-config.mjs",
+    "generate": "nuxt generate && node scripts/externalize-nuxt-config.mjs",
+    "preview": "nuxt preview",
+    "postinstall": "nuxt prepare",
+    "typecheck": "nuxt typecheck",
     "test": "node --test tests/*.test.mjs",
     "test:e2e": "playwright test"
   },
   "dependencies": {
+    "nuxt": "4.7.0",
     "qrcode": "1.5.4",
-    "vue": "3.5.46"
+    "reka-ui": "^2.12.0",
+    "vue": "3.5.46",
+    "vue-router": "^5.0.0"
   },
   "devDependencies": {
     "@playwright/test": "1.65.1",
-    "@vitejs/plugin-vue": "6.0.11",
-    "vite": "7.3.8"
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.2",
+    "vue-tsc": "^2.2.8"
   }
 }
