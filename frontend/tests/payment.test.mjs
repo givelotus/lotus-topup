@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { atoms, capabilityFor, paymentLinks, paymentPath, remainingForWallet } from '../src/payment.js';
+import { atoms, capabilityFor, paymentLinks, paymentPath, remainingForWallet } from '../app/utils/payment.js';
 
 const address = 'rxpi1p' + 'a'.repeat(60);
 const path = '/r/' + 'a'.repeat(43);

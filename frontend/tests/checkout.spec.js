@@ -14,10 +14,25 @@ const catalogs = [
   { button: 'Travel eSIM', product: '1 GB travel data', country: 'JP', kind: 'esim' },
 ];
 
+const marketLabels = {
+  AF: 'Afghanistan',
+  JP: 'Japan',
+  KE: 'Kenya',
+  PH: 'Philippines',
+  GB: 'United Kingdom',
+  US: 'United States',
+  ZW: 'Zimbabwe',
+};
+
+async function selectCountry(page, code) {
+  await page.getByRole('combobox', { name: /country|redeemed|use the eSIM/i }).click();
+  await page.getByRole('option', { name: marketLabels[code] || code, exact: true }).click();
+}
+
 async function fillQuote(page, options) {
   await page.getByRole('button', { name: options.button, exact: true }).click();
   if (options.phone) await page.getByLabel('Number receiving the top-up').fill(options.phone);
-  if (options.country) await page.locator('#country').selectOption(options.country);
+  if (options.country) await selectCountry(page, options.country);
   if (options.meter) await page.getByLabel('Meter or account number').fill(options.meter);
   await page.getByRole('button', { name: 'Find options' }).click();
   await page.getByRole('radio', { name: new RegExp(options.product.replaceAll('$', '\\$')) }).check();
@@ -188,7 +203,7 @@ test('second eSIM receipt cannot display the first eSIM QR', async ({ page, requ
   const firstSrc = await qr.getAttribute('src');
   await page.goBack();
   await expect(page.getByRole('heading', { name: 'Travel eSIM' })).toBeVisible();
-  await page.locator('#country').selectOption('KE');
+  await selectCountry(page, 'KE');
   const second = await fillQuote(page, { ...tab, country: 'KE' });
   await injection(request, second.receipt.payment_address, atomic(second.receipt.expected));
   await expect(qr).toBeVisible();
@@ -237,7 +252,7 @@ test('Afghanistan gift card checkout keeps both button labels steady during requ
   await page.setViewportSize({ width: 320, height: 568 });
   await page.goto('/');
   await page.getByRole('button', { name: 'Gift cards', exact: true }).click();
-  await page.locator('#country').selectOption('AF');
+  await selectCountry(page, 'AF');
 
   async function checkPending(path, selector, label, status) {
     const release = Promise.withResolvers();
@@ -274,16 +289,17 @@ test('Afghanistan gift card checkout keeps both button labels steady during requ
 test('airtime clears hidden country and commits only a verified carrier correction', async ({ page, request }) => {
   await page.goto('/');
   await page.getByRole('button', { name: 'Utilities', exact: true }).click();
-  await page.locator('#country').selectOption('KE');
+  await selectCountry(page, 'KE');
   await page.getByRole('button', { name: 'Airtime & data', exact: true }).click();
   await page.getByLabel('Number receiving the top-up').fill('+263 77 123 7770');
   const lookup = page.waitForRequest((item) => item.url().endsWith('/api/offers'));
   await page.getByRole('button', { name: 'Find options' }).click();
   expect((await lookup).postDataJSON().country).toBeNull();
-  const brand = page.getByLabel('Mobile carrier');
-  await expect(brand).toHaveValue('Econet');
-  await expect(brand.locator('option')).toHaveText(['Econet', 'NetOne']);
-  await brand.selectOption('NetOne');
+  const brand = page.getByRole('combobox', { name: 'Mobile carrier' });
+  await expect(brand).toContainText('Econet');
+  await brand.click();
+  await expect(page.getByRole('option')).toHaveText(['Econet', 'NetOne']);
+  await page.getByRole('option', { name: 'NetOne', exact: true }).click();
   await page.getByRole('radio', { name: /500 MB mobile data.*NetOne/ }).check();
   await page.getByLabel('Address for an XPI refund').fill(refund);
   await page.getByRole('button', { name: 'Get XPI quote' }).click();
